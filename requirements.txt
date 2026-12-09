@@ -1,0 +1,9 @@
+﻿numpy
+scipy
+pandas
+pyarrow
+matplotlib
+streamlit
+pytest
+pyyaml
+threadpoolctl

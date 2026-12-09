@@ -1,0 +1,38 @@
+﻿seed: 0
+
+paths:
+  raw: data/raw
+  interim: data/interim
+  processed: data/processed
+  outputs: outputs
+
+sampling:
+  hash_mod: 1000
+  main_threshold: 30   # băm % 1000 < 30 (~3%)
+  dev_threshold: 6     # băm % 1000 < 6  (~0.6%)
+
+time:
+  start_date: "2022-03-01"   # day_index = 1, theo UTC
+  n_days: 184
+  train: [1, 140]
+  val: [141, 162]
+  test: [163, 184]
+
+eval:
+  N: 20
+  K: [10, 20]
+  W: 7
+  n_boot: 1000
+
+replay:
+  T_start: 162
+  T_end: 177
+
+# TODO: chốt lưới tham số ở mục 4.2, ghi vào docs/decision_log.md
+model:
+  f: null
+  lam: null
+  alpha: null
+  tau: null
+  eps: null
+  n_iter: null
