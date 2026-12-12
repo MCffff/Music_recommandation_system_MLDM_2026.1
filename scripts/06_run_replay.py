@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import sys
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -22,20 +24,41 @@ from src.pipeline.replay import get_backend, resolve
 LOG = logging.getLogger("daily_replay")
 
 
-def read_events(cfg, strict):
-    processed = ROOT / cfg["paths"]["processed"]
-    load_events = resolve("src.data.io", "load_events")
-    if load_events is None:
-        load_events = resolve("src.common.io", "load_events")
-        if load_events is not None:
-            LOG.info("Dùng src.common.io.load_events từ nhánh A")
-        elif strict:
-            raise ImportError("Thiếu load_events trong src.data.io và src.common.io")
+def _event_loader(processed, strict):
+    """Giữ hợp đồng một đối số nếu đường dẫn khớp cấu hình mặc định của A."""
+    for module in ("src.data.io", "src.common.io"):
+        loader = resolve(module, "load_events")
+        if loader is None:
+            continue
+        # Chỉ kiểm tra chữ ký. Lỗi bên trong loader phải được báo nguyên vẹn.
+        try:
+            inspect.signature(loader).bind("train", processed_dir=processed)
+        except TypeError:
+            default_path = ROOT / "config.yaml"
+            default = "data/processed"
+            if default_path.is_file():
+                settings = yaml.safe_load(default_path.read_text(encoding="utf-8-sig")) or {}
+                default = settings.get("paths", {}).get("processed", default)
+            if processed != (ROOT / default).resolve():
+                continue
         else:
-            LOG.warning("Chưa có load_events của A. Đọc trực tiếp events_<split>.parquet.")
+            loader = partial(loader, processed_dir=processed)
+        LOG.info("Dùng %s.load_events, thư mục %s", module, processed)
+        return loader
 
-            def load_events(split):
-                return pd.read_parquet(processed / f"events_{split}.parquet")
+    if strict:
+        raise ImportError(f"Thiếu load_events của A hỗ trợ processed_dir={processed}")
+    LOG.warning("Không có load_events phù hợp. Đọc Parquet trực tiếp từ %s", processed)
+
+    def read_split(split):
+        return pd.read_parquet(processed / f"events_{split}.parquet")
+
+    return read_split
+
+
+def read_events(cfg, strict):
+    processed = (ROOT / cfg["paths"]["processed"]).resolve()
+    load_events = _event_loader(processed, strict)
 
     frames = []
     bounds = cfg["time"]
