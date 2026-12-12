@@ -1,38 +1,65 @@
-﻿seed: 0
-
+# Đường dẫn tính từ thư mục gốc của repo.
+seed: 42
 paths:
   raw: data/raw
   interim: data/interim
   processed: data/processed
-  outputs: outputs
+  outputs: outputs/
+  results: experiments/results/
+  checkpoint: outputs/models/als_final.npz
 
 sampling:
   hash_mod: 1000
-  main_threshold: 30   # băm % 1000 < 30 (~3%)
-  dev_threshold: 6     # băm % 1000 < 6  (~0.6%)
+  main_threshold: 30
+  dev_threshold: 6
 
 time:
-  start_date: "2022-03-01"   # day_index = 1, theo UTC
+  start_date: "2022-03-01"
   n_days: 184
-  train: [1, 140]
-  val: [141, 162]
-  test: [163, 184]
+  train_end: &train_end 140
+  val_end: &val_end 162
+  test_end: &test_end 184
+  train: [1, *train_end]
+  val: [141, *val_end]
+  test: [163, *test_end]
 
 eval:
   N: 20
-  K: [10, 20]
+  K_list: &cutoffs [10, 20]
+  K: *cutoffs
   W: 7
   n_boot: 1000
 
 replay:
-  T_start: 162
-  T_end: 177
+  replay_start: &start 162
+  replay_end: &end 177
+  T_start: *start
+  T_end: *end
+  popularity_days: 30
+  retrain: false
+  # Giới hạn bộ nhớ tạm cho điểm và chỉ số khi xếp hạng theo lô.
+  score_memory_mb: 128
+  strict_contracts: false
 
-# TODO: chốt lưới tham số ở mục 4.2, ghi vào docs/decision_log.md
-model:
-  f: null
-  lam: null
-  alpha: null
-  tau: null
-  eps: null
-  n_iter: null
+# Giữ khóa model của repo để các script trước có thể đọc cùng cấu hình.
+model: &als
+  mode: freq_recency
+  modes: [binary, freq, freq_recency]
+  f: 64
+  lam: 0.1
+  alpha: 15.0
+  tau: 14.0
+  eps: 1.0
+  n_iter: 15
+  batch_size: 2048
+  retrain_interval: 7
+  retrain_iter: 5
+als: *als
+
+rerank:
+  rho: 0.5
+
+demo:
+  per_group: 10
+  min_events: 10
+  min_active_days: 3
