@@ -1,17 +1,25 @@
-"""Implicit ALS core updates and sparse confidence matrix helpers."""
+"""Implicit ALS training, objective, fold-in, scoring, and model saving."""
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import LinAlgError, cho_factor, cho_solve
+
+from src.common.io import save_model
 
 
 def prepare_confidence_matrices(
     C: sp.spmatrix,
 ) -> tuple[sp.csr_matrix, sp.csc_matrix]:
     C_csr = C.tocsr()
-    C_csr.sum_duplicates()
+    if not C_csr.has_canonical_format:
+        C_csr.sum_duplicates()
+        C_csr.sort_indices()
     C_csc = C_csr.tocsc()
     return C_csr, C_csc
 
@@ -23,7 +31,6 @@ def fold_in(
     lam: float,
     YtY: np.ndarray | None = None,
 ) -> np.ndarray:
-    
     if lam <= 0:
         raise ValueError(f"lam must be positive, got {lam}")
 
@@ -53,7 +60,6 @@ def update_side(
     Y: np.ndarray,
     lam: float,
 ) -> np.ndarray:
-    
     R_csr = R.tocsr()
     if R_csr.shape[1] != Y.shape[0]:
         raise ValueError(
@@ -73,6 +79,7 @@ def update_users(
     Y: np.ndarray,
     lam: float,
 ) -> np.ndarray:
+    """Update user factor matrix X using row-compressed confidence matrix C_csr."""
     return update_side(C_csr, Y, lam)
 
 
@@ -81,5 +88,200 @@ def update_items(
     X: np.ndarray,
     lam: float,
 ) -> np.ndarray:
+    """Update item factor matrix Y symmetrically using column-compressed C_csc."""
     C_csc_mat = C_csc.tocsc()
     return update_side(C_csc_mat.T, X, lam)
+
+
+def objective(
+    R: sp.spmatrix,
+    X: np.ndarray,
+    Y: np.ndarray,
+    lam: float,
+    batch_size: int = 500_000,
+) -> float:
+    if lam <= 0:
+        raise ValueError(f"lam must be positive, got {lam}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    R_csr = R.tocsr()
+    if not R_csr.has_canonical_format:
+        R_csr.sum_duplicates()
+
+    X_arr = np.asarray(X, dtype=np.float64)
+    Y_arr = np.asarray(Y, dtype=np.float64)
+    if R_csr.shape != (X_arr.shape[0], Y_arr.shape[0]):
+        raise ValueError(
+            f"Shape mismatch: R={R_csr.shape}, X={X_arr.shape}, Y={Y_arr.shape}"
+        )
+    if X_arr.shape[1] != Y_arr.shape[1]:
+        raise ValueError(
+            f"Latent dimension mismatch: X has {X_arr.shape[1]}, Y has {Y_arr.shape[1]}"
+        )
+
+    all_pairs = float(np.sum((X_arr.T @ X_arr) * (Y_arr.T @ Y_arr)))
+    reg = float(lam * (np.sum(X_arr * X_arr) + np.sum(Y_arr * Y_arr)))
+
+    obs_term = 0.0
+    indptr = R_csr.indptr
+    indices = R_csr.indices
+    data = R_csr.data
+    n_users = R_csr.shape[0]
+
+    u_start = 0
+    while u_start < n_users:
+        s = indptr[u_start]
+        u_end = u_start + 1
+        while u_end < n_users and (indptr[u_end + 1] - s) <= batch_size:
+            u_end += 1
+        e = indptr[u_end]
+
+        if e > s:
+            if e - s <= batch_size:
+                rows = np.repeat(np.arange(u_start, u_end), np.diff(indptr[u_start : u_end + 1]))
+                cols = indices[s:e]
+                c_vals = data[s:e]
+                pred = np.einsum("nf,nf->n", X_arr[rows], Y_arr[cols])
+                obs_term += float(np.sum(c_vals * (1.0 - pred) ** 2 - pred ** 2))
+            else:
+                # Single row exceeds batch_size: chunk its observed items directly.
+                xu = X_arr[u_start]
+                for offset in range(s, e, batch_size):
+                    stop = min(offset + batch_size, e)
+                    pred = Y_arr[indices[offset:stop]] @ xu
+                    c_vals = data[offset:stop]
+                    obs_term += float(np.sum(c_vals * (1.0 - pred) ** 2 - pred ** 2))
+        u_start = u_end
+
+    return all_pairs + obs_term + reg
+
+
+def train_als(
+    C: sp.spmatrix,
+    f: int,
+    lam: float,
+    n_iter: int = 15,
+    seed: int = 0,
+    X0: np.ndarray | None = None,
+    Y0: np.ndarray | None = None,
+    tol: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[float]]:
+    if f <= 0:
+        raise ValueError(f"f must be positive, got {f}")
+    if lam <= 0:
+        raise ValueError(f"lam must be positive, got {lam}")
+    if n_iter < 0:
+        raise ValueError(f"n_iter must be non-negative, got {n_iter}")
+
+    C_csr, C_csc = prepare_confidence_matrices(C)
+    n_users, n_items = C_csr.shape
+
+    rng = np.random.default_rng(seed)
+    if Y0 is not None:
+        Y = np.array(Y0, dtype=np.float64, copy=True)
+        if Y.shape != (n_items, f):
+            raise ValueError(f"Y0 must have shape {(n_items, f)}, got {Y.shape}")
+    else:
+        Y = 0.01 * rng.standard_normal((n_items, f))
+
+    if X0 is not None:
+        X = np.array(X0, dtype=np.float64, copy=True)
+        if X.shape != (n_users, f):
+            raise ValueError(f"X0 must have shape {(n_users, f)}, got {X.shape}")
+    else:
+        X = np.zeros((n_users, f), dtype=np.float64)
+
+    hist: list[float] = []
+    for _ in range(n_iter):
+        X = update_users(C_csr, Y, lam)
+        Y = update_items(C_csc, X, lam)
+        loss = objective(C_csr, X, Y, lam)
+        hist.append(loss)
+        if (
+            tol is not None
+            and len(hist) >= 2
+            and hist[-2] > 0.0
+            and abs(hist[-2] - loss) / hist[-2] < tol
+        ):
+            break
+
+    return X, Y, hist
+
+
+def score_users(
+    X_batch: np.ndarray,
+    Y: np.ndarray,
+    seen: sp.spmatrix | np.ndarray | None = None,
+    topn: int = 20,
+    batch_size: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if topn < 0:
+        raise ValueError(f"topn must be non-negative, got {topn}")
+
+    X32 = np.asarray(X_batch, dtype=np.float32)
+    Y32 = np.asarray(Y, dtype=np.float32)
+    if X32.ndim != 2 or Y32.ndim != 2 or X32.shape[1] != Y32.shape[1]:
+        raise ValueError(f"Incompatible shapes: X_batch={X32.shape}, Y={Y32.shape}")
+
+    n_batch, n_items = X32.shape[0], Y32.shape[0]
+    k = min(int(topn), n_items)
+    if n_batch == 0 or k == 0:
+        return np.empty((n_batch, 0), dtype=np.int64), np.empty((n_batch, 0), dtype=np.float32)
+
+    seen_csr: sp.csr_matrix | None = None
+    seen_dense: np.ndarray | None = None
+    if seen is not None:
+        if seen.shape != (n_batch, n_items):
+            raise ValueError(f"seen shape {seen.shape} != {(n_batch, n_items)}")
+        if sp.issparse(seen):
+            seen_csr = seen.tocsr()
+        else:
+            seen_dense = np.asarray(seen, dtype=bool)
+
+    if batch_size is None:
+        # Cap each float32 score block at ~128 MB.
+        max_rows = max(1, (128 * 1024 * 1024) // max(1, 4 * n_items))
+        step = min(n_batch, max_rows, 2048)
+    else:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        step = min(n_batch, int(batch_size))
+
+    top_idx = np.empty((n_batch, k), dtype=np.int64)
+    top_scores = np.empty((n_batch, k), dtype=np.float32)
+    YT = Y32.T
+
+    for start in range(0, n_batch, step):
+        end = min(start + step, n_batch)
+        scores = X32[start:end] @ YT
+        if seen_csr is not None:
+            r, c = seen_csr[start:end].nonzero()
+            scores[r, c] = -np.inf
+        elif seen_dense is not None:
+            scores[seen_dense[start:end]] = -np.inf
+
+        if k < n_items:
+            part = np.argpartition(-scores, k - 1, axis=1)[:, :k]
+            part_scores = np.take_along_axis(scores, part, axis=1)
+            order = np.argsort(-part_scores, axis=1, kind="stable")
+            top_idx[start:end] = np.take_along_axis(part, order, axis=1)
+            top_scores[start:end] = np.take_along_axis(part_scores, order, axis=1)
+        else:
+            order = np.argsort(-scores, axis=1, kind="stable")
+            top_idx[start:end] = order
+            top_scores[start:end] = np.take_along_axis(scores, order, axis=1)
+
+    return top_idx, top_scores
+
+
+def save_als_model(
+    path: str | Path,
+    X: np.ndarray,
+    Y: np.ndarray,
+    params: Mapping[str, Any],
+    seed: int,
+    **extra_meta: Any,
+) -> None:
+    meta: dict[str, Any] = {**params, "seed": int(seed), **extra_meta}
+    save_model(path, X, Y, meta=meta)
