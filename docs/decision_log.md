@@ -1,4 +1,4 @@
-﻿# Nhật ký quyết định
+# Nhật ký quyết định
 
 | Ngày | Quyết định | Lý do | Người ghi |
 | --- | --- | --- | --- |
@@ -9,3 +9,8 @@
 | 2026-12-14 | Khoảng tin cậy bootstrap 95% (n_boot = 1000, seed cố định) và so sánh cặp theo người dùng | Định lượng độ bất định và kiểm định chênh lệch có ý nghĩa giữa hai mô hình | Chính (C) |
 | 2026-12-14 | Tham số baseline: Popularity đếm distinct users trong 30 ngày; Repeat dùng suy giảm mũ τ = 14 ngày; Random dùng SeedSequence([base_seed, T, u]) | Chống nhiễu nghe lặp cực đoan ở Popularity và đảm bảo Random bất biến khi chạy lô/lẻ | Chính (C) |
 | 2026-12-14 | Xử lý ca đặc biệt: bỏ qua người dùng không có đáp án khỏi mẫu số; cold-start fallback về Popularity; loại bài thiếu vector hợp lệ | Tránh chia cho 0 và giữ pipeline chạy ổn định ở mọi ngày replay | Chính (C) |
+| 2026-12-18 | Cài đặt 3 chế độ trọng số tin cậy (`compute_confidence`, chỉ lấy `day_index <= T`): `binary` (`c = 1 + α`), `freq` (`s = r_ui`), `freq_recency` (`s = Σ exp(-(T - day_index)/τ)`), với `c = 1 + α·log1p(s/ε)` cho hai chế độ sau | Kìm hãm nhiễu nghe lặp cực đoan qua nén logarit, loại bỏ rò rỉ dữ liệu tương lai và giữ đúng giao diện CSR cho ALS và pipeline | Thành viên B (B) |
+| 2026-12-18 | Khởi tạo và vòng lặp ALS (`train_als`): khởi tạo `Y ~ N(0, 0.01²)` theo `seed`, `X = 0`; `n_iter = 15`, mặc định `tol = None` (không bật dừng sớm theo mức giảm tương đối của `J`, hỗ trợ tùy chọn `tol`); giải hệ con bằng Cholesky (`cho_factor`/`cho_solve`, dự phòng `np.linalg.solve`) | Khởi tạo nhỏ giúp ổn định bước cập nhật đầu; `X = 0` hợp lệ vì nửa vòng đầu giải `X` từ `Y`; Cholesky khai thác tính xác định dương để giải nhanh và chính xác | Thành viên B (B) |
+| 2026-12-18 | Kiểu số thực và chia lô trong ALS: huấn luyện và tính `objective` bằng `float64` (lô tối đa `500.000` cặp quan sát); chấm điểm `score_users` bằng `float32`, tự chia lô giới hạn vùng điểm ở ~128 MB (tối đa `2048` người/lô) và xếp hạng bằng `argpartition` | Giữ độ chính xác số học cho ma trận Gram và hệ tuyến tính khi huấn luyện, đồng thời tránh tràn RAM khi nhân `X @ Y.T` trên ~50.000 bài hát | Thành viên B (B) |
+| 2026-12-18 | Chạy ALS đơn luồng ở đợt 1 (chưa bật đa tiến trình 3.9) | Ưu tiên bản chạy đúng và qua đủ unit test làm mốc chuẩn trước khi đo thời gian một vòng trên mẫu dev ở đợt 2 | Thành viên B (B) |
+| 2026-12-18 | Hỗ trợ khởi tạo nóng qua `Y0` (và `X0`) trong `train_als`; lưu mô hình bằng `save_als_model` qua `io.save_model` gồm `X`, `Y` và `meta_json` (siêu tham số, `seed`, `mode`, `T`) vào `.npz` | Phục vụ huấn luyện lại định kỳ trong `replay.py` và đồng bộ định dạng checkpoint với `06_run_replay.py` | Thành viên B (B) |
