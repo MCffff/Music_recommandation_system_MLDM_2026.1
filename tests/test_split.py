@@ -19,6 +19,7 @@ from src.data.build_events import (
     compute_day_index,
     map_ids_sorted,
 )
+from src.data.embeddings import process_embeddings
 from src.data.sampling import TOTAL_DATASET_USERS, user_hash_bucket
 
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
@@ -168,3 +169,42 @@ def test_processed_repeat_rate_and_median() -> None:
 
     assert 0.50 <= repeat_rate <= 0.57
     assert 70 <= median_listens <= 90
+
+
+def test_process_embeddings_imputation_and_l2() -> None:
+    # Unsorted track_ids: track 20 (zero, artist 2 has non-zero track 10),
+    # track 30 (zero, artist 3 has NO non-zero track -> global mean fallback),
+    # track 10 (non-zero), track 40 (non-zero).
+    track_ids = np.array([30, 10, 40, 20], dtype=np.int64)
+    art_ids = np.array([3, 2, 1, 2], dtype=np.int64)
+    vectors = np.array([
+        [0.0, 0.0, 0.0],
+        [3.0, 4.0, 0.0],
+        [0.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0],
+    ], dtype=np.float64)
+    ordered_track_ids = np.array([10, 20, 30, 40], dtype=np.int64)
+
+    mat, stats = process_embeddings(track_ids, art_ids, vectors, ordered_track_ids)
+    assert mat.shape == (4, 3)
+    assert mat.dtype == np.float32
+    assert stats["n_zero_rows"] == 2
+    assert stats["n_imputed_by_artist"] == 1
+    assert stats["n_imputed_by_global"] == 1
+    assert stats["n_still_zero"] == 0
+    assert np.allclose(np.linalg.norm(mat, axis=1), 1.0, atol=1e-6)
+    # Track 20 (row 1) imputed by same-artist Track 10 (row 0), so both match
+    assert np.allclose(mat[1], mat[0], atol=1e-6)
+
+
+@pytest.mark.skipif(
+    not (PROCESSED_DIR / "embeddings.npy").is_file(),
+    reason="processed embeddings.npy not built yet",
+)
+def test_processed_embeddings_file() -> None:
+    emb = np.load(PROCESSED_DIR / "embeddings.npy", mmap_mode="r")
+    assert emb.shape == (50_000, 128)
+    assert emb.dtype == np.float32
+    assert np.isfinite(emb).all()
+    norms = np.linalg.norm(emb, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
