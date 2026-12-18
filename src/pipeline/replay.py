@@ -9,7 +9,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
+from inspect import unwrap
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -186,21 +188,54 @@ def resolve(module, name):
     return getattr(mod, name, None)
 
 
-def get_backend(strict=False, local_only=False):
-    functions = {}
+def function_info(fn):
+    """Trả tên đầy đủ và tên dự phòng, kể cả khi hàm được bọc bởi partial."""
+    fn = unwrap(fn)
+    while isinstance(fn, partial):
+        fn = unwrap(fn.func)
+    module = getattr(fn, "__module__", type(fn).__module__)
+    qualname = getattr(fn, "__qualname__", type(fn).__qualname__)
+    name = getattr(fn, "__name__", qualname.rsplit(".", 1)[-1])
+    return f"{module}.{qualname}", name if name.startswith("_local_") else None
+
+
+def _check_backend(api, *, strict, log_steps):
+    """Kiểm tra toàn bộ hàm đã chọn trước khi đọc dữ liệu hoặc chạy replay."""
+    steps = ("load_events", *CONTRACTS) if hasattr(api, "load_events") else CONTRACTS
     missing = []
+    for name in steps:
+        fn = getattr(api, name, None)
+        if not callable(fn):
+            # Chỉ có thể xảy ra khi truyền trực tiếp một api chưa đầy đủ.
+            missing.append(name)
+            continue
+        qualified, fallback = function_info(fn)
+        if log_steps:
+            status = f"FALLBACK: {fallback}" if fallback else "REAL"
+            LOG.info("%s -> %s (%s)", name, qualified, status)
+        if fallback:
+            missing.append(f"{CONTRACTS[name][0]}.{name}" if name in CONTRACTS else name)
+
+    if strict and missing:
+        message = "Replay chính thức thiếu hàm thật: " + ", ".join(missing)
+        LOG.error(message)
+        raise RuntimeError(message)
+    return tuple(missing)
+
+
+def get_backend(strict=False, local_only=False, *, load_events=None):
+    """Chọn một lần các hàm dùng cho replay. CLI kiểm tra thêm loader của A."""
+    functions = {}
+    if load_events is not None:
+        functions["load_events"] = load_events
     for name, (module, local) in CONTRACTS.items():
         fn = None if local_only else resolve(module, name)
-        if fn is None:
-            missing.append(f"{module}.{name}")
-            fn = local
-        functions[name] = fn
-    if missing and not local_only:
-        message = "Thiếu hàm của nhóm: " + ", ".join(missing)
-        if strict:
-            raise ImportError(message)
-        LOG.warning("%s. Dùng bản tham chiếu của D cho các hàm này.", message)
-    return SimpleNamespace(**functions, reference_functions=tuple(missing))
+        functions[name] = fn if callable(fn) else local
+    api = SimpleNamespace(**functions)
+    api.reference_functions = _check_backend(api, strict=strict, log_steps=True)
+    if api.reference_functions and not local_only:
+        LOG.warning("Dùng bản tham chiếu của D cho: %s", ", ".join(api.reference_functions))
+    return api
 
 
 def _metric_values(result, k):
@@ -381,7 +416,11 @@ def run_replay(
     if model not in ("popularity", "als"):
         raise ValueError("model phải là popularity hoặc als")
     opts, replay = cfg["model"], cfg["replay"]
-    api = api or get_backend(strict=replay["strict_contracts"])
+    if api is None:
+        api = get_backend(strict=replay["strict_contracts"])
+    elif replay["strict_contracts"]:
+        # Không cho phép bỏ qua kiểm tra bằng cách truyền api có sẵn.
+        _check_backend(api, strict=True, log_steps=False)
     mode = mode or opts["mode"]
     start = replay["replay_start"] if T_start is None else T_start
     end = replay["replay_end"] if T_end is None else T_end
