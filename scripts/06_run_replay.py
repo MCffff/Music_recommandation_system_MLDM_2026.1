@@ -1,4 +1,4 @@
-"""Từ thư mục gốc: python scripts/06_run_replay.py [--retrain] [--strict]."""
+"""Chạy Daily Replay. Dùng --strict hoặc --official để cấm hàm dự phòng."""
 
 from __future__ import annotations
 
@@ -7,59 +7,92 @@ import inspect
 import json
 import logging
 import sys
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 import pandas as pd
-import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.common.config import REPO_ROOT as ROOT
+from src.common.config import load_config, resolve_path
 from src.pipeline.make_demo_data import make_demo_data, save_demo_data
-from src.pipeline.replay import get_backend, resolve
+from src.pipeline.replay import function_info, get_backend, resolve
 
-LOG = logging.getLogger("daily_replay")
+LOG = logging.getLogger("src.pipeline")
+
+
+@contextmanager
+def _replay_logging(outputs):
+    """Ghi cả log của các mô-đun pipeline, đóng tệp cả khi kiểm tra thất bại."""
+    outputs.mkdir(parents=True, exist_ok=True)
+    handlers = (
+        logging.StreamHandler(),
+        logging.FileHandler(outputs / "replay.log", encoding="utf-8"),
+    )
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    old_level, old_propagate = LOG.level, LOG.propagate
+    try:
+        LOG.setLevel(logging.INFO)
+        LOG.propagate = False
+        for handler in handlers:
+            handler.setFormatter(formatter)
+            LOG.addHandler(handler)
+        yield
+    finally:
+        for handler in handlers:
+            LOG.removeHandler(handler)
+            handler.close()
+        LOG.setLevel(old_level)
+        LOG.propagate = old_propagate
+
+
+def _local_load_events(split, *, processed_dir):
+    return pd.read_parquet(processed_dir / f"events_{split}.parquet")
+
+
+def _processed_dir(cfg):
+    return resolve_path(ROOT / cfg["paths"]["processed"])
 
 
 def _event_loader(processed, strict):
     """Giữ hợp đồng một đối số nếu đường dẫn khớp cấu hình mặc định của A."""
     for module in ("src.data.io", "src.common.io"):
         loader = resolve(module, "load_events")
-        if loader is None:
+        if not callable(loader) or function_info(loader)[1]:
             continue
         # Chỉ kiểm tra chữ ký. Lỗi bên trong loader phải được báo nguyên vẹn.
+        signature = inspect.signature(loader)
         try:
-            inspect.signature(loader).bind("train", processed_dir=processed)
+            signature.bind("train", processed_dir=processed)
         except TypeError:
-            default_path = ROOT / "config.yaml"
-            default = "data/processed"
-            if default_path.is_file():
-                settings = yaml.safe_load(default_path.read_text(encoding="utf-8-sig")) or {}
-                default = settings.get("paths", {}).get("processed", default)
-            if processed != (ROOT / default).resolve():
+            try:
+                signature.bind("train")
+            except TypeError:
                 continue
-        else:
-            loader = partial(loader, processed_dir=processed)
-        LOG.info("Dùng %s.load_events, thư mục %s", module, processed)
-        return loader
+            default_path = ROOT / "config.yaml"
+            settings = load_config(default_path) if default_path.is_file() else {}
+            default = settings.get("paths", {}).get("processed", "data/processed")
+            if processed != resolve_path(ROOT / default):
+                continue
+            return loader
+        return partial(loader, processed_dir=processed)
 
     if strict:
         raise ImportError(f"Thiếu load_events của A hỗ trợ processed_dir={processed}")
-    LOG.warning("Không có load_events phù hợp. Đọc Parquet trực tiếp từ %s", processed)
-
-    def read_split(split):
-        return pd.read_parquet(processed / f"events_{split}.parquet")
-
-    return read_split
+    return partial(_local_load_events, processed_dir=processed)
 
 
 def read_events(cfg, strict):
-    processed = (ROOT / cfg["paths"]["processed"]).resolve()
-    load_events = _event_loader(processed, strict)
+    """Giữ giao diện đọc độc lập và lỗi ImportError khi thiếu loader của A."""
+    return _read_splits(cfg, _event_loader(_processed_dir(cfg), strict))
 
+
+def _read_splits(cfg, load_events):
     frames = []
     bounds = cfg["time"]
     for split, lo, hi in (
@@ -89,7 +122,7 @@ def read_events(cfg, strict):
 
 def load_checkpoint(cfg, declared_day=None):
     """Chỉ dùng X,Y khi biết đúng mốc train. Không đoán từ tên als_final."""
-    path = ROOT / cfg["paths"]["checkpoint"]
+    path = resolve_path(cfg["paths"]["checkpoint"])
     start = cfg["replay"]["replay_start"]
     if not path.is_file():
         LOG.warning("Không có %s. Huấn luyện ALS từ lịch sử đến T=%d.", path, start)
@@ -118,9 +151,9 @@ def load_checkpoint(cfg, declared_day=None):
         return {"X": X, "Y": Y}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Daily replay và dữ liệu trình diễn offline")
-    parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--config", type=Path, help="Tệp YAML, tính từ thư mục gốc dự án")
     parser.add_argument(
         "--retrain",
         action=argparse.BooleanOptionalAction,
@@ -129,6 +162,7 @@ def main():
     )
     parser.add_argument(
         "--strict",
+        "--official",
         action="store_true",
         help="Dừng nếu thiếu hàm A/B/C, không dùng bản tham chiếu của D",
     )
@@ -137,33 +171,28 @@ def main():
         type=int,
         help="Mốc huấn luyện đã được B xác nhận, chỉ dùng khi NPZ thiếu mốc",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     started = perf_counter()
-    with args.config.open(encoding="utf-8-sig") as stream:
-        cfg = yaml.safe_load(stream)
-    outputs = ROOT / cfg["paths"]["outputs"]
-    outputs.mkdir(exist_ok=True, parents=True)
-    (ROOT / cfg["paths"]["results"]).mkdir(exist_ok=True, parents=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[
-            logging.StreamHandler(),
-            logging.FileHandler(outputs / "replay.log", encoding="utf-8"),
-        ],
-    )
+    cfg = load_config(args.config)
+    outputs = resolve_path(cfg["paths"]["outputs"])
     if args.retrain is not None:
         cfg["replay"]["retrain"] = args.retrain
-    strict = args.strict or cfg["replay"]["strict_contracts"]
-    LOG.info(
-        "Bắt đầu replay seed=%s retrain=%s strict=%s", cfg["seed"], cfg["replay"]["retrain"], strict
-    )
-    api = get_backend(strict=strict)
-    ev = read_events(cfg, strict)
-    checkpoint = load_checkpoint(cfg, args.checkpoint_day)
-    samples, history, metrics = make_demo_data(ev, cfg, api, checkpoint=checkpoint)
-    save_demo_data(samples, history, metrics, outputs, cfg["model"]["mode"])
-    LOG.info("Hoàn tất sau %.2fs", perf_counter() - started)
+    strict = args.strict or cfg["replay"].get("strict_contracts", False)
+    cfg["replay"]["strict_contracts"] = strict
+    with _replay_logging(outputs):
+        LOG.info(
+            "Bắt đầu replay seed=%s retrain=%s strict=%s",
+            cfg["seed"], cfg["replay"]["retrain"], strict,
+        )
+        # Chọn loader trước, kiểm tra cả 10 hàm cùng lúc, rồi dùng đúng hàm đã ghi log.
+        loader = _event_loader(_processed_dir(cfg), strict=False)
+        api = get_backend(strict=strict, load_events=loader)
+        ev = _read_splits(cfg, api.load_events)
+        checkpoint = load_checkpoint(cfg, args.checkpoint_day)
+        samples, history, metrics = make_demo_data(ev, cfg, api, checkpoint=checkpoint)
+        resolve_path(cfg["paths"]["results"]).mkdir(exist_ok=True, parents=True)
+        save_demo_data(samples, history, metrics, outputs, cfg["model"]["mode"])
+        LOG.info("Hoàn tất sau %.2fs", perf_counter() - started)
 
 
 if __name__ == "__main__":
