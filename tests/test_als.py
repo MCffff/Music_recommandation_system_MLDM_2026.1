@@ -280,3 +280,23 @@ def test_replay_resolves_role_b_contracts():
     assert api.train_als is train_als
     assert api.fold_in is fold_in
     assert api.score_users is score_users
+
+
+def test_train_als_multiprocessing_matches_single_thread(random_confidence_matrix: sp.csr_matrix):
+    """Verify multi-worker train_als produces identical factors and objective to single-thread."""
+    timings: list[float] = []
+    X1, Y1, hist1 = train_als(random_confidence_matrix, f=6, lam=0.5, n_iter=4, seed=7, n_workers=1)
+    X2, Y2, hist2 = train_als(
+        random_confidence_matrix,
+        f=6,
+        lam=0.5,
+        n_iter=4,
+        seed=7,
+        n_workers=2,
+        timings_out=timings,
+    )
+
+    assert len(timings) == 4
+    assert np.allclose(X1, X2, atol=1e-12)
+    assert np.allclose(Y1, Y2, atol=1e-12)
+    assert np.allclose(hist1, hist2, rtol=1e-12)

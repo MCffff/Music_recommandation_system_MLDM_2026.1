@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import shared_memory
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import LinAlgError, cho_factor, cho_solve
+from threadpoolctl import threadpool_limits
 
 from src.common.io import save_model
 
@@ -16,6 +20,7 @@ from src.common.io import save_model
 def prepare_confidence_matrices(
     C: sp.spmatrix,
 ) -> tuple[sp.csr_matrix, sp.csc_matrix]:
+    """Build CSR and CSC sparse confidence matrices for alternating updates."""
     C_csr = C.tocsr()
     if not C_csr.has_canonical_format:
         C_csr.sum_duplicates()
@@ -31,6 +36,11 @@ def fold_in(
     lam: float,
     YtY: np.ndarray | None = None,
 ) -> np.ndarray:
+    """Solve the closed-form weighted Ridge subproblem for a single vector.
+
+    Solves:
+        (Y^T Y + Y_idx^T diag(c - 1) Y_idx + lam * I) x = Y_idx^T c
+    """
     if lam <= 0:
         raise ValueError(f"lam must be positive, got {lam}")
 
@@ -45,7 +55,7 @@ def fold_in(
     c_arr = np.asarray(c, dtype=np.float64)
 
     A = np.asarray(YtY, dtype=np.float64) + (Yi.T * (c_arr - 1.0)) @ Yi
-    A[np.diag_indices(f)] += lam
+    A.flat[:: f + 1] += lam
     b = Yi.T @ c_arr
 
     try:
@@ -55,22 +65,121 @@ def fold_in(
         return np.linalg.solve(A, b)
 
 
+def _solve_row_chunk_worker(
+    args: tuple[
+        str,
+        tuple[int, int],
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        float,
+        np.ndarray,
+    ],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Worker solving a batch of active rows with single-threaded BLAS."""
+    shm_name, y_shape, row_ids, sub_indptr, sub_indices, sub_data, lam, YtY = args
+    shm = shared_memory.SharedMemory(name=shm_name)
+    try:
+        Y = np.ndarray(y_shape, dtype=np.float64, buffer=shm.buf)
+        f = y_shape[1]
+        out = np.empty((len(row_ids), f), dtype=np.float64)
+        with threadpool_limits(limits=1, user_api="blas"):
+            for k in range(len(row_ids)):
+                s, e = int(sub_indptr[k]), int(sub_indptr[k + 1])
+                out[k] = fold_in(Y, sub_indices[s:e], sub_data[s:e], lam, YtY=YtY)
+        return row_ids, out
+    finally:
+        shm.close()
+
+
+def _build_chunk_tasks(
+    R_csr: sp.csr_matrix,
+    active_rows: np.ndarray,
+    shm_name: str,
+    y_shape: tuple[int, int],
+    lam: float,
+    YtY: np.ndarray,
+    n_chunks: int,
+) -> list[tuple[Any, ...]]:
+    """Partition active rows and slice their CSR payloads for worker processes."""
+    splits = np.array_split(active_rows, min(n_chunks, len(active_rows)))
+    indptr = R_csr.indptr
+    indices = R_csr.indices
+    data = R_csr.data
+    tasks = []
+    for chunk in splits:
+        if len(chunk) == 0:
+            continue
+        lengths = indptr[chunk + 1] - indptr[chunk]
+        sub_indptr = np.empty(len(chunk) + 1, dtype=np.int64)
+        sub_indptr[0] = 0
+        np.cumsum(lengths, out=sub_indptr[1:])
+        total_nnz = int(sub_indptr[-1])
+        sub_indices = np.empty(total_nnz, dtype=indices.dtype)
+        sub_data = np.empty(total_nnz, dtype=np.float64)
+        for pos, u in enumerate(chunk):
+            s_src, e_src = int(indptr[u]), int(indptr[u + 1])
+            s_dst, e_dst = int(sub_indptr[pos]), int(sub_indptr[pos + 1])
+            sub_indices[s_dst:e_dst] = indices[s_src:e_src]
+            sub_data[s_dst:e_dst] = data[s_src:e_src]
+        tasks.append((shm_name, y_shape, chunk, sub_indptr, sub_indices, sub_data, lam, YtY))
+    return tasks
+
+
 def update_side(
     R: sp.spmatrix,
     Y: np.ndarray,
     lam: float,
+    n_workers: int = 1,
+    executor: ProcessPoolExecutor | None = None,
 ) -> np.ndarray:
+    """Update all latent vectors on one side given the fixed opposite matrix."""
+    if n_workers < 1:
+        raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+
     R_csr = R.tocsr()
     if R_csr.shape[1] != Y.shape[0]:
         raise ValueError(
             f"Shape mismatch: R has {R_csr.shape[1]} cols, Y has {Y.shape[0]} rows"
         )
 
-    YtY = Y.T @ Y
-    X = np.zeros((R_csr.shape[0], Y.shape[1]), dtype=np.float64)
-    for u in range(R_csr.shape[0]):
-        s, e = R_csr.indptr[u], R_csr.indptr[u + 1]
-        X[u] = fold_in(Y, R_csr.indices[s:e], R_csr.data[s:e], lam, YtY=YtY)
+    Y_arr = np.ascontiguousarray(Y, dtype=np.float64)
+    YtY = Y_arr.T @ Y_arr
+    X = np.zeros((R_csr.shape[0], Y_arr.shape[1]), dtype=np.float64)
+    active_rows = np.flatnonzero(np.diff(R_csr.indptr) > 0)
+    if len(active_rows) == 0:
+        return X
+
+    if n_workers == 1 and executor is None:
+        indptr = R_csr.indptr
+        indices = R_csr.indices
+        data = R_csr.data
+        for u in active_rows:
+            s, e = int(indptr[u]), int(indptr[u + 1])
+            X[u] = fold_in(Y_arr, indices[s:e], data[s:e], lam, YtY=YtY)
+        return X
+
+    workers = max(1, int(n_workers))
+    # Share Y read-only across spawned workers to avoid pickling Y per chunk.
+    shm = shared_memory.SharedMemory(create=True, size=Y_arr.nbytes)
+    try:
+        shared_Y = np.ndarray(Y_arr.shape, dtype=np.float64, buffer=shm.buf)
+        shared_Y[:] = Y_arr
+        n_chunks = min(len(active_rows), max(workers * 2, workers))
+        tasks = _build_chunk_tasks(
+            R_csr, active_rows, shm.name, Y_arr.shape, lam, YtY, n_chunks=n_chunks
+        )
+        if executor is not None:
+            for row_ids, block in executor.map(_solve_row_chunk_worker, tasks):
+                X[row_ids] = block
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as own_executor:
+                for row_ids, block in own_executor.map(_solve_row_chunk_worker, tasks):
+                    X[row_ids] = block
+    finally:
+        shm.close()
+        shm.unlink()
     return X
 
 
@@ -78,19 +187,23 @@ def update_users(
     C_csr: sp.spmatrix,
     Y: np.ndarray,
     lam: float,
+    n_workers: int = 1,
+    executor: ProcessPoolExecutor | None = None,
 ) -> np.ndarray:
     """Update user factor matrix X using row-compressed confidence matrix C_csr."""
-    return update_side(C_csr, Y, lam)
+    return update_side(C_csr, Y, lam, n_workers=n_workers, executor=executor)
 
 
 def update_items(
     C_csc: sp.spmatrix,
     X: np.ndarray,
     lam: float,
+    n_workers: int = 1,
+    executor: ProcessPoolExecutor | None = None,
 ) -> np.ndarray:
     """Update item factor matrix Y symmetrically using column-compressed C_csc."""
     C_csc_mat = C_csc.tocsc()
-    return update_side(C_csc_mat.T, X, lam)
+    return update_side(C_csc_mat.T, X, lam, n_workers=n_workers, executor=executor)
 
 
 def objective(
@@ -100,6 +213,14 @@ def objective(
     lam: float,
     batch_size: int = 500_000,
 ) -> float:
+    """Compute weighted ALS objective J(X, Y) without forming the dense N x M matrix.
+
+    Uses the decomposition:
+        J = sum_u x_u^T (Y^T Y) x_u
+          + sum_{(u, i) in obs} [c_{ui} (1 - x_u^T y_i)^2 - (x_u^T y_i)^2]
+          + lam * (||X||_F^2 + ||Y||_F^2)
+    Observed pairs are evaluated in batches of at most ``batch_size`` entries.
+    """
     if lam <= 0:
         raise ValueError(f"lam must be positive, got {lam}")
     if batch_size < 1:
@@ -166,13 +287,34 @@ def train_als(
     X0: np.ndarray | None = None,
     Y0: np.ndarray | None = None,
     tol: float | None = None,
+    n_workers: int = 1,
+    timings_out: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[float]]:
+    """Train Implicit ALS with alternating closed-form Ridge updates.
+
+    Args:
+        C: Sparse confidence matrix of shape (n_users, n_items).
+        f: Latent factor dimension.
+        lam: Positive L2 regularization coefficient.
+        n_iter: Number of alternating iterations.
+        seed: Random seed for normal initialization when ``Y0`` is None.
+        X0: Optional initial user factor matrix (n_users, f).
+        Y0: Optional initial item factor matrix (n_items, f) for warm-start.
+        tol: Optional relative objective-change threshold for early stopping.
+        n_workers: Worker processes (>1 uses multiprocessing with 1 BLAS thread/worker).
+        timings_out: Optional list populated with wall-clock seconds per iteration.
+
+    Returns:
+        Tuple ``(X, Y, hist)`` where ``hist`` records ``J(X, Y)`` after each loop.
+    """
     if f <= 0:
         raise ValueError(f"f must be positive, got {f}")
     if lam <= 0:
         raise ValueError(f"lam must be positive, got {lam}")
     if n_iter < 0:
         raise ValueError(f"n_iter must be non-negative, got {n_iter}")
+    if n_workers < 1:
+        raise ValueError(f"n_workers must be >= 1, got {n_workers}")
 
     C_csr, C_csc = prepare_confidence_matrices(C)
     n_users, n_items = C_csr.shape
@@ -193,18 +335,33 @@ def train_als(
         X = np.zeros((n_users, f), dtype=np.float64)
 
     hist: list[float] = []
-    for _ in range(n_iter):
-        X = update_users(C_csr, Y, lam)
-        Y = update_items(C_csc, X, lam)
-        loss = objective(C_csr, X, Y, lam)
-        hist.append(loss)
-        if (
-            tol is not None
-            and len(hist) >= 2
-            and hist[-2] > 0.0
-            and abs(hist[-2] - loss) / hist[-2] < tol
-        ):
-            break
+    if timings_out is not None:
+        timings_out.clear()
+
+    def _run_loop(executor: ProcessPoolExecutor | None) -> tuple[np.ndarray, np.ndarray]:
+        nonlocal X, Y
+        for _ in range(n_iter):
+            t0 = perf_counter()
+            X = update_users(C_csr, Y, lam, n_workers=n_workers, executor=executor)
+            Y = update_items(C_csc, X, lam, n_workers=n_workers, executor=executor)
+            loss = objective(C_csr, X, Y, lam)
+            if timings_out is not None:
+                timings_out.append(perf_counter() - t0)
+            hist.append(loss)
+            if (
+                tol is not None
+                and len(hist) >= 2
+                and hist[-2] > 0.0
+                and abs(hist[-2] - loss) / hist[-2] < tol
+            ):
+                break
+        return X, Y
+
+    if n_workers > 1 and n_iter > 0:
+        with ProcessPoolExecutor(max_workers=n_workers) as executor:
+            X, Y = _run_loop(executor)
+    else:
+        X, Y = _run_loop(None)
 
     return X, Y, hist
 
@@ -216,6 +373,20 @@ def score_users(
     topn: int = 20,
     batch_size: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Score candidate items in float32 mini-batches, mask seen items, and return top-N.
+
+    Args:
+        X_batch: User latent matrix of shape (n_batch, f).
+        Y: Item latent matrix of shape (n_items, f).
+        seen: Optional sparse matrix or boolean mask of shape (n_batch, n_items)
+            marking already-heard items to exclude with ``-inf``.
+        topn: Number of top-scoring items to return per user.
+        batch_size: Optional internal row-chunk size to bound float32 score RAM.
+
+    Returns:
+        Tuple ``(top_idx, top_scores)`` of shapes ``(n_batch, k)`` sorted descending,
+        where ``k = min(topn, n_items)``.
+    """
     if topn < 0:
         raise ValueError(f"topn must be non-negative, got {topn}")
 
@@ -283,5 +454,6 @@ def save_als_model(
     seed: int,
     **extra_meta: Any,
 ) -> None:
+    """Save ALS factors ``X``, ``Y``, hyperparameters, and ``seed`` via ``io.save_model``."""
     meta: dict[str, Any] = {**params, "seed": int(seed), **extra_meta}
     save_model(path, X, Y, meta=meta)
