@@ -1,0 +1,36 @@
+# Lưới tham số cho thí nghiệm trên validation (T = 140), đọc bởi scripts/05_run_experiments.py.
+# BẢN ĐỀ XUẤT của C — B chốt lưới (mục 4.2) rồi ghi vào docs/decision_log.md trước khi chạy.
+# Không chỉnh lưới theo kết quả test.
+
+# Cấu hình gốc; khóa nào bỏ trống sẽ lấy từ mục model trong config.yaml.
+base: {}
+
+# Seed cho suite "seeds" (4.6): cấu hình cuối chạy ít nhất 3 seed.
+seeds: [42, 43, 44]
+
+# 4.3 Ablation: mỗi chế độ trọng số tinh chỉnh tham số riêng của nó, giữ f và lam như base.
+ablation:
+  binary:
+    alpha: [1.0, 5.0, 15.0, 40.0]
+  freq:
+    alpha: [1.0, 5.0, 15.0, 40.0]
+  freq_recency:
+    alpha: [1.0, 5.0, 15.0, 40.0]
+    tau: [7.0, 14.0, 30.0]
+
+# 4.5 Độ nhạy: đổi từng tham số một quanh base.
+sensitivity:
+  f: [16, 32, 64, 128]
+  lam: [0.01, 0.1, 1.0, 10.0]
+  alpha: [1.0, 5.0, 15.0, 40.0]
+  tau: [7.0, 14.0, 30.0]
+
+# 4.4 Đường học: J và NDCG@K theo số vòng cho f nhỏ/lớn × lam nhỏ/lớn.
+curves:
+  n_iter: 25
+  eval_every: 1
+  configs:
+    - {f: 16, lam: 0.01}
+    - {f: 128, lam: 0.01}
+    - {f: 16, lam: 10.0}
+    - {f: 128, lam: 10.0}

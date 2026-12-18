@@ -139,12 +139,14 @@ def main(argv: list[str] | None = None) -> int:
         use_dev=args.dev,
         include_test=(args.split == "test"),
     )
+    # Dev-sample rows must never mix with main-sample rows in results.csv.
+    split_label = f"dev_{args.split}" if args.dev else args.split
     n_users, n_items = _infer_dimensions(processed_dir, events)
     targets_new, targets_fam = build_targets(events, T, W=W)
     cohorts = get_eval_cohorts(targets_new, targets_fam)
     LOG.info(
         "Split=%s T=%d | users(new=%d, fam=%d, total=%d)",
-        args.split,
+        split_label,
         T,
         len(cohorts["new"]),
         len(cohorts["fam"]),
@@ -171,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         model="random",
         config_id=f"random_seed{seed}",
         seed=seed,
-        split=args.split,
+        split=split_label,
         T=T,
         n_items=n_items,
         item_pop=item_pop,
@@ -194,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         model="recent_popularity",
         config_id=f"pop_{pop_days}d",
         seed=seed,
-        split=args.split,
+        split=split_label,
         T=T,
         n_items=n_items,
         item_pop=item_pop,
@@ -217,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         model="pure_repeat",
         config_id=f"repeat_tau{int(tau) if tau.is_integer() else tau}",
         seed=seed,
-        split=args.split,
+        split=split_label,
         T=T,
         n_items=n_items,
         item_pop=item_pop,
@@ -243,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
             model="item_knn",
             config_id=f"knn_tau{int(tau) if tau.is_integer() else tau}",
             seed=seed,
-            split=args.split,
+            split=split_label,
             T=T,
             n_items=n_items,
             item_pop=item_pop,
