@@ -240,7 +240,10 @@ def recommend_random(
         heard = seen_map.get(uid, set())
         if group == "new":
             if heard:
-                candidates = np.array([i for i in valid_ids if int(i) not in heard], dtype=np.int64)
+                # Vectorised mask: a per-item Python loop is too slow on the main sample.
+                heard_idx = np.fromiter(heard, dtype=np.int64, count=len(heard))
+                keep = ~np.isin(valid_ids, heard_idx, assume_unique=True)
+                candidates = valid_ids[keep]
             else:
                 candidates = valid_ids
         else:
