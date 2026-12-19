@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -501,6 +502,11 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = parse_args(argv)
+    if args.workers > 1:
+        # Mỗi tiến trình con chỉ dùng 1 luồng BLAS. Mặc định OpenBLAS giữ bộ đệm cho mọi lõi, nên
+        # 8 tiến trình trên mẫu chính vượt bộ nhớ ảo của Windows (WinError 1455, BrokenProcessPool).
+        for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ.setdefault(var, "1")
     cfg = _load_yaml(args.config)
     grid = _load_yaml(args.grid) if args.grid.is_file() else {}
     if args.T is None:
