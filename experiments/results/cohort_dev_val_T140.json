@@ -1,0 +1,10 @@
+{
+  "split": "dev_val",
+  "T": 140,
+  "W": 7,
+  "n_new": 6132,
+  "n_fam": 5497,
+  "n_all": 6559,
+  "sha256_new": "491b4d2ac470352c5bb656dea05605d1827da5024a3525f52edc7adfeeaddda4",
+  "sha256_fam": "41cb309070fca31b038d8a0e73b513cd1c3f8c16e549e273ca9a7de1373b9990"
+}
