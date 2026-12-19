@@ -4,7 +4,8 @@
 
 # Cấu hình gốc; khóa nào bỏ trống lấy từ mục model trong config.yaml (eps = 1, n_iter = 15).
 # Sau bước quét sơ bộ (prelim), điền f và lam đã đóng băng vào đây rồi mới chạy ablation.
-base: {}
+# Đóng băng từ quét sơ bộ trên mẫu chính, validation T = 140 (selection_val_T140.csv): f = 64, lam = 1.
+base: {f: 64, lam: 1.0}
 
 # Một seed cho prelim và ablation (cùng seed với baseline và bootstrap, config.yaml: 42).
 # Mục seeds dùng cho suite "seeds" (4.6): cấu hình cuối chạy ít nhất 3 seed.
