@@ -3,6 +3,8 @@
 Chỉ chạy trên validation (mặc định T = 140; [N] thêm 147, 154). Không bao giờ đọc events_test.
 
 Ví dụ (từ thư mục gốc):
+    python scripts/05_run_experiments.py --suite baselines prelim compare   # quét sơ bộ f, lam
+    python scripts/05_run_experiments.py --suite ablation compare --workers 8
     python scripts/05_run_experiments.py --suite baselines ablation compare
     python scripts/05_run_experiments.py --suite sensitivity curves
     python scripts/05_run_experiments.py --suite seeds compare
@@ -12,7 +14,9 @@ Ví dụ (từ thư mục gốc):
     experiments/results/results.csv               một dòng cho mỗi (model, config, seed, T, K, group, metric)
     experiments/results/runs.csv                  tham số, J cuối, thời gian huấn luyện mỗi lần chạy ALS
     experiments/results/learning_curves.csv       J và chỉ số theo vòng lặp (suite curves)
-    experiments/results/ablation_<split>_T<T>.csv cấu hình tốt nhất mỗi chế độ + baseline, có CI
+    experiments/results/cohort_<split>_T<T>.json  số người và mã băm tập đánh giá (khóa một lần)
+    experiments/results/selection_<split>_T<T>.csv cấu hình tốt nhất, cấu hình hòa, cấu hình được chọn
+    experiments/results/ablation_<split>_T<T>.csv cấu hình được chọn mỗi chế độ + baseline, có CI
     experiments/results/paired_<split>_T<T>.csv   so sánh cặp (bootstrap hiệu theo từng người)
     experiments/results/seeds_<split>_T<T>.csv    trung bình và độ lệch chuẩn qua các seed
     outputs/per_user/<split>_T<T>/*.parquet       chỉ số theo từng người (cho so sánh cặp)
@@ -21,6 +25,8 @@ Ví dụ (từ thư mục gốc):
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import sys
 import time
@@ -46,9 +52,9 @@ from src.eval.experiments import (
     ALSConfig,
     RunKey,
     als_recommendations,
-    best_config_per_mode,
     build_confidence,
     expand_ablation,
+    expand_prelim,
     expand_sensitivity,
     item_popularity_share,
     iterate_als,
@@ -57,6 +63,7 @@ from src.eval.experiments import (
     per_user_long,
     per_user_path,
     save_per_user,
+    select_simplest_near_best,
     train_and_recommend,
 )
 from src.eval.metrics import evaluate
@@ -69,7 +76,7 @@ from src.models.baselines import (
 )
 
 LOG = logging.getLogger("run_experiments")
-SUITES = ("baselines", "ablation", "sensitivity", "seeds", "curves", "compare")
+SUITES = ("baselines", "prelim", "ablation", "sensitivity", "seeds", "curves", "compare")
 
 
 @dataclass
@@ -95,6 +102,7 @@ class Context:
     results_dir: Path
     per_user_root: Path
     force: bool
+    n_workers: int = 1
     done: set[tuple[str, str, int]] = field(default_factory=set)
 
 
@@ -129,6 +137,33 @@ def _existing_runs(path: Path, split: str, T: int) -> set[tuple[str, str, int]]:
     return {(str(m), str(c), int(s)) for m, c, s in df[["model", "config_id", "seed"]].drop_duplicates().to_numpy()}
 
 
+def _ids_hash(users: Any) -> str:
+    return hashlib.sha256(np.asarray(sorted(int(u) for u in users), dtype=np.int64).tobytes()).hexdigest()
+
+
+def lock_cohorts(results_dir: Path, split: str, T: int, W: int, cohorts: dict[str, list[int]]) -> None:
+    """Fix the evaluation users once: save counts and a hash, abort if a later run differs.
+
+    Every configuration must be scored on exactly the same users, so a changed cohort
+    (different data, different targets code) must stop the run instead of mixing results.
+    """
+    info = {"split": split, "T": T, "W": W,
+            **{f"n_{g}": len(cohorts[g]) for g in ("new", "fam", "all")},
+            **{f"sha256_{g}": _ids_hash(cohorts[g]) for g in ("new", "fam")}}
+    path = results_dir / f"cohort_{split}_T{T}.json"
+    if path.is_file():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if old != info:
+            raise SystemExit(
+                f"Tập người dùng đánh giá khác lần trước ({path}):\n  đã lưu: {old}\n  hiện tại: {info}\n"
+                "Xóa tệp này chỉ khi chắc chắn dữ liệu đã đổi và mọi kết quả cũ sẽ chạy lại."
+            )
+        return
+    results_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+    LOG.info("Đã khóa tập người dùng đánh giá: new=%d fam=%d (%s)", info["n_new"], info["n_fam"], path.name)
+
+
 def build_context(args: argparse.Namespace, cfg: dict[str, Any]) -> Context:
     processed_dir = args.processed_dir or (ROOT / cfg["paths"]["processed"])
     T = int(args.T)
@@ -149,12 +184,14 @@ def build_context(args: argparse.Namespace, cfg: dict[str, Any]) -> Context:
         split, T, n_users, n_items, len(cohorts["new"]), len(cohorts["fam"]), len(cohorts["all"]),
     )
 
+    results_dir = args.results_dir or (ROOT / cfg["paths"]["results"])
+    lock_cohorts(Path(results_dir), split, T, W, cohorts)
+
     pop_days = int(cfg["replay"]["popularity_days"])
     hist = events.loc[events["day_index"] <= T]
     catalog = np.unique(hist["track_idx"].to_numpy(dtype=np.int64))
     pop = popularity_scores(events, T, n_items, days=pop_days)
     order = catalog[np.lexsort((catalog, -pop[catalog]))]
-    results_dir = args.results_dir or (ROOT / cfg["paths"]["results"])
     results_path = Path(results_dir) / "results.csv"
 
     return Context(
@@ -179,6 +216,7 @@ def build_context(args: argparse.Namespace, cfg: dict[str, Any]) -> Context:
         results_dir=Path(results_dir),
         per_user_root=args.per_user_dir or (ROOT / cfg["paths"]["outputs"] / "per_user"),
         force=bool(args.force),
+        n_workers=int(args.workers),
         done=_existing_runs(results_path, split, T),
     )
 
@@ -274,6 +312,7 @@ def run_als_configs(ctx: Context, configs: list[ALSConfig], seeds: list[int], li
         recs, hist = train_and_recommend(
             ctx.events, ctx.T, cfg, seed, ctx.n_users, ctx.n_items,
             ctx.cohorts["new"], ctx.cohorts["fam"], ctx.catalog, ctx.popular, ctx.N,
+            n_workers=ctx.n_workers,
         )
         train_sec = time.perf_counter() - t0
         record(ctx, "als", cfg.config_id, seed, recs)
@@ -296,7 +335,7 @@ def run_curves(ctx: Context, base: ALSConfig, curves: dict[str, Any]) -> None:
         LOG.info("Đường học %s", cfg.config_id)
         C = build_confidence(ctx.events, ctx.T, cfg, ctx.n_users, ctx.n_items)
         rows = []
-        for it, X, Y, J in iterate_als(C, cfg.f, cfg.lam, n_iter, ctx.seed):
+        for it, X, Y, J in iterate_als(C, cfg.f, cfg.lam, n_iter, ctx.seed, n_workers=ctx.n_workers):
             row_base = {"split": ctx.split, "T": ctx.T, "config_id": cfg.config_id,
                         "seed": ctx.seed, "iter": it, "J": J}
             if it % every and it != n_iter:
@@ -314,20 +353,69 @@ def run_curves(ctx: Context, base: ALSConfig, curves: dict[str, Any]) -> None:
         _append_csv(pd.DataFrame(rows), out)
 
 
-def run_compare(ctx: Context, ablation_ids: set[str], base: ALSConfig, seeds: list[int]) -> None:
-    """Ablation table, paired comparisons, and multi-seed summary from results.csv."""
+def _same_users_per_group(res: pd.DataFrame) -> dict[str, int]:
+    """Every ranking-metric row of a group must have the same number of users."""
+    rank = res[res["metric"].str.match(r"^(Recall|NDCG|HitRate)@")]
+    counts = rank.groupby("group")["n_users"].agg(["min", "max"])
+    bad = counts[counts["min"] != counts["max"]]
+    if not bad.empty:
+        raise SystemExit(f"Các dòng cùng nhóm có số người khác nhau, không so sánh được:\n{bad}")
+    return {g: int(r["min"]) for g, r in counts.iterrows()}
+
+
+def run_compare(ctx: Context, ablation_cfgs: list[ALSConfig], prelim_cfgs: list[ALSConfig],
+                base: ALSConfig, seeds: list[int]) -> None:
+    """Config selection, ablation table, paired comparisons, and multi-seed summary."""
     if not ctx.results_path.is_file():
         LOG.warning("Chưa có results.csv, bỏ qua compare")
         return
     res = load_results_csv(ctx.results_path)
     res = res[(res["split"] == ctx.split) & (res["T"] == ctx.T)]
-    main_metric = f"NDCG@{max(ctx.K_list)}"
+    K = max(ctx.K_list)
+    main_metric = f"NDCG@{K}"
+    LOG.info("Số người mỗi nhóm (mọi dòng khớp): %s", _same_users_per_group(res))
 
-    abl = res[(res["model"] != "als") | res["config_id"].isin(ablation_ids)]
-    best = best_config_per_mode(abl, split=ctx.split, T=ctx.T, metric=main_metric, group="new",
-                                seed=ctx.seed)
-    best_ids = dict(zip(best["mode"], best["config_id"]))
-    LOG.info("Cấu hình tốt nhất mỗi chế độ (%s, nhóm new): %s", main_metric, best_ids)
+    def loader(cfg: ALSConfig) -> pd.DataFrame | None:
+        p = per_user_path(ctx.per_user_root, ctx.split, ctx.T, "als", cfg.config_id, ctx.seed)
+        return load_per_user(p) if p.is_file() else None
+
+    decisions: list[dict[str, Any]] = []
+
+    def decide(stage: str, cfgs: list[ALSConfig]) -> ALSConfig | None:
+        """Best by NDCG@K of the new group; among configs tied with it, the simplest."""
+        sub = res[(res["model"] == "als") & (res["seed"] == ctx.seed) & (res["metric"] == main_metric)
+                  & (res["group"] == "new") & res["config_id"].isin({c.config_id for c in cfgs})]
+        scores = dict(zip(sub["config_id"], sub["value"]))
+        if not scores:
+            return None
+        chosen, tied = select_simplest_near_best(cfgs, scores, loader, group="new", K=K,
+                                                 n_boot=ctx.n_boot, boot_seed=ctx.seed)
+        best_id = max(scores, key=scores.get)
+        tied_ids = {c.config_id for c in tied}
+        for c in cfgs:
+            if c.config_id in scores:
+                decisions.append({"stage": stage, "config_id": c.config_id, "f": c.f, "lam": c.lam,
+                                  "alpha": c.alpha, "tau": c.tau, main_metric: scores[c.config_id],
+                                  "best": c.config_id == best_id, "tied_with_best": c.config_id in tied_ids,
+                                  "chosen": c.config_id == chosen.config_id})
+        LOG.info("%s: chọn %s (tốt nhất %s, hòa với tốt nhất: %d cấu hình)",
+                 stage, chosen.config_id, best_id, len(tied))
+        return chosen
+
+    if prelim_cfgs:
+        pre = decide("prelim", prelim_cfgs)
+        if pre is not None:
+            LOG.info("Quét sơ bộ: đóng băng f=%d, lam=%g cho ablation (ghi vào base của val_grid.yaml)",
+                     pre.f, pre.lam)
+    best_ids: dict[str, str] = {}
+    for mode in ("binary", "freq", "freq_recency"):
+        chosen = decide(f"ablation_{mode}", [c for c in ablation_cfgs if c.mode == mode])
+        if chosen is not None:
+            best_ids[mode] = chosen.config_id
+    if decisions:
+        pd.DataFrame(decisions).to_csv(ctx.results_dir / f"selection_{ctx.split}_T{ctx.T}.csv",
+                                       index=False, encoding="utf-8")
+    LOG.info("Cấu hình chọn mỗi chế độ (%s, nhóm new): %s", main_metric, best_ids)
 
     baseline_keys = {
         "random": RunKey("random", f"random_seed{ctx.seed}", ctx.seed),
@@ -360,6 +448,7 @@ def run_compare(ctx: Context, ablation_ids: set[str], base: ALSConfig, seeds: li
     ]
     pairs += [(m, b) for m in ("als_freq_recency", "als_freq", "als_binary")
               for b in ("recent_popularity", "pure_repeat", "random")]
+    pairs += [("recent_popularity", "random"), ("pure_repeat", "random")]  # baseline hơn ngẫu nhiên?
     frames = []
     for a, b in pairs:
         if a not in keys or b not in keys:
@@ -399,6 +488,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--T", type=int, default=None, help="Mặc định time.train_end (140)")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--n-boot", type=int, default=None)
+    p.add_argument("--workers", type=int, default=1, help="Số tiến trình huấn luyện ALS (B dùng 8)")
     p.add_argument("--suite", nargs="+", choices=SUITES, default=["baselines", "ablation", "compare"])
     p.add_argument("--limit", type=int, default=None, help="Chỉ chạy N lần ALS đầu (thử nhanh)")
     p.add_argument("--force", action="store_true", help="Chạy lại cả lần đã có kết quả")
@@ -418,12 +508,15 @@ def main(argv: list[str] | None = None) -> int:
 
     base = ALSConfig.from_mapping({**cfg["model"], **(grid.get("base") or {})})
     seeds = [int(s) for s in grid.get("seeds", [cfg["seed"]])]
+    prelim_cfgs = expand_prelim(base, grid.get("prelim") or {})
     ablation_cfgs = expand_ablation(base, grid.get("ablation") or {})
     sensitivity_cfgs = expand_sensitivity(base, grid.get("sensitivity") or {})
 
     ctx = build_context(args, cfg)
     if "baselines" in args.suite:
         run_baselines(ctx)
+    if "prelim" in args.suite:
+        run_als_configs(ctx, prelim_cfgs, [ctx.seed], args.limit)
     if "ablation" in args.suite:
         run_als_configs(ctx, ablation_cfgs, [ctx.seed], args.limit)
     if "sensitivity" in args.suite:
@@ -433,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     if "curves" in args.suite:
         run_curves(ctx, base, grid.get("curves") or {})
     if "compare" in args.suite:
-        run_compare(ctx, {c.config_id for c in ablation_cfgs}, base, seeds)
+        run_compare(ctx, ablation_cfgs, prelim_cfgs, base, seeds)
     return 0
 
 
