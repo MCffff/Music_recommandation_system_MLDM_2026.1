@@ -7,7 +7,7 @@ Every function only reads events with ``day_index <= T`` when building recommend
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -115,6 +115,68 @@ def expand_ablation(base: ALSConfig, grid: Mapping[str, Mapping[str, Sequence[An
     return _dedupe(configs)
 
 
+def expand_prelim(base: ALSConfig, grid: Mapping[str, Any]) -> list[ALSConfig]:
+    """Preliminary sweep of f and lam in one neutral weighting mode (all other params at base).
+
+    ``grid`` is ``{"mode": "freq", "f": [...], "lam": [...]}``; f and lam are then frozen
+    for the ablation so that no weighting mode gets a tuning advantage.
+    """
+    if not grid:
+        return []
+    unknown = set(grid) - {"mode", "f", "lam"}
+    if unknown:
+        raise ValueError(f"Unknown prelim keys: {sorted(unknown)}")
+    mode = str(grid.get("mode", "freq"))
+    fs = grid.get("f", [base.f])
+    lams = grid.get("lam", [base.lam])
+    return _dedupe(
+        ALSConfig.from_mapping({**base.to_dict(), "mode": mode, "f": f, "lam": lam})
+        for f in fs
+        for lam in lams
+    )
+
+
+def simplicity_key(cfg: ALSConfig) -> tuple[float, float, float, float]:
+    """Order for "simpler": smaller f, then larger lam, smaller alpha, larger tau (closer to freq)."""
+    return (cfg.f, -cfg.lam, cfg.alpha, -cfg.tau)
+
+
+def select_simplest_near_best(
+    configs: Sequence[ALSConfig],
+    scores: Mapping[str, float],
+    load_per_user: Callable[[ALSConfig], pd.DataFrame | None],
+    *,
+    group: str = "new",
+    K: int = 20,
+    n_boot: int = 1000,
+    boot_seed: int = 0,
+) -> tuple[ALSConfig, list[ALSConfig]]:
+    """Pick the best config by ``scores``; among those statistically tied with it, the simplest.
+
+    "Tied" means the paired bootstrap CI of the per-user NDCG@K difference (best - other)
+    contains 0. Configs without a score or without per-user metrics are ignored.
+    Returns ``(chosen, tied)`` where ``tied`` includes the best config itself.
+    """
+    ranked = sorted((c for c in configs if c.config_id in scores),
+                    key=lambda c: (-scores[c.config_id], simplicity_key(c)))
+    if not ranked:
+        raise ValueError("No scored config to choose from")
+    best = ranked[0]
+    best_df = load_per_user(best)
+    tied = [best]
+    if best_df is not None:
+        a = best_df[(best_df["group"] == group) & (best_df["K"] == K)].set_index("user_idx")["NDCG"]
+        for other in ranked[1:]:
+            df = load_per_user(other)
+            if df is None:
+                continue
+            b = df[(df["group"] == group) & (df["K"] == K)].set_index("user_idx")["NDCG"]
+            res = paired_bootstrap_ci(a, b, n_boot=n_boot, seed=boot_seed)
+            if res["ci_low"] <= 0 <= res["ci_high"]:
+                tied.append(other)
+    return min(tied, key=simplicity_key), tied
+
+
 def expand_sensitivity(base: ALSConfig, grid: Mapping[str, Sequence[Any]]) -> list[ALSConfig]:
     """One-at-a-time sweep: change a single parameter around the base config."""
     configs: list[ALSConfig] = [base]
@@ -211,16 +273,17 @@ def train_and_recommend(
     catalog: np.ndarray,
     cold_fallback: Sequence[int],
     topn: int = 20,
+    n_workers: int = 1,
 ) -> tuple[dict[str, dict[int, list[int]]], list[float]]:
     """Train ALS on history up to T and return recommendations and the objective history."""
     C = build_confidence(events, T, cfg, n_users, n_items)
-    X, Y, hist = train_als(C, cfg.f, cfg.lam, n_iter=cfg.n_iter, seed=seed)
+    X, Y, hist = train_als(C, cfg.f, cfg.lam, n_iter=cfg.n_iter, seed=seed, n_workers=n_workers)
     recs = als_recommendations(X, Y, C, users_new, users_fam, catalog, cold_fallback, topn)
     return recs, [float(h) for h in hist]
 
 
 def iterate_als(
-    C: sp.csr_matrix, f: int, lam: float, n_iter: int, seed: int
+    C: sp.csr_matrix, f: int, lam: float, n_iter: int, seed: int, n_workers: int = 1
 ) -> Iterable[tuple[int, np.ndarray, np.ndarray, float]]:
     """Yield ``(iteration, X, Y, J)`` after each ALS sweep (same sequence as ``train_als``).
 
@@ -229,7 +292,7 @@ def iterate_als(
     """
     Y: np.ndarray | None = None
     for it in range(1, n_iter + 1):
-        X, Y, h = train_als(C, f, lam, n_iter=1, seed=seed, Y0=Y)
+        X, Y, h = train_als(C, f, lam, n_iter=1, seed=seed, Y0=Y, n_workers=n_workers)
         yield it, X, Y, float(h[-1])
 
 
