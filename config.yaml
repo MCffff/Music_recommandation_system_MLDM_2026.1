@@ -47,7 +47,7 @@ model: &als
   modes: [binary, freq, freq_recency]
   f: 64
   lam: 0.1
-  alpha: 15.0
+  alpha: 10.0
   tau: 14.0
   eps: 1.0
   n_iter: 15
@@ -55,6 +55,24 @@ model: &als
   retrain_interval: 7
   retrain_iter: 5
 als: *als
+
+# Lưới tham số đã chốt của B (khớp experiments/configs/val_grid.yaml).
+grid:
+  val_grid: experiments/configs/val_grid.yaml
+  preliminary_freq:
+    f: [16, 32, 64]
+    lam: [0.01, 0.1, 1.0]
+  ablation:
+    binary:
+      alpha: [1.0, 10.0, 40.0]
+    freq:
+      alpha: [1.0, 10.0, 40.0]
+    freq_recency:
+      alpha: [1.0, 10.0, 40.0]
+      tau: [7.0, 14.0, 30.0]
+  eps: 1.0
+  n_iter: 15
+  seeds: [42, 43, 44]
 
 rerank:
   rho: 0.5
