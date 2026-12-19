@@ -24,6 +24,8 @@ from scipy import sparse
 from scipy.linalg import solve
 from threadpoolctl import threadpool_limits
 
+from src.pipeline.checkpoint import check_history_coverage, validate_checkpoint
+
 LOG = logging.getLogger(__name__)
 METRIC_COLUMNS = [
     "T",
@@ -441,7 +443,8 @@ def run_replay(
     """Chạy 'popularity' hoặc 'als'. Trả ReplayResult(metrics, demo).
 
     model cũng có thể là dict X, Y của B đã xác nhận huấn luyện đến T_start.
-    Nếu truyền checkpoint trực tiếp, bên gọi phải kiểm tra mốc huấn luyện.
+    Với dict X,Y cũ không có metadata, bên gọi xác nhận mốc huấn luyện.
+    Replay chính thức luôn yêu cầu đầy đủ thông tin từ script 04.
     Không dùng nhóm demo để lọc tập người được tính metric.
     """
     replay_started = perf_counter()
@@ -478,17 +481,19 @@ def run_replay(
     days = range(start, end + 1)
     X = Y = YtY = None
     if model == "als" and checkpoint is not None:
-        if any(
-            int(checkpoint[k]) != start
-            for k in ("T", "trained_until", "cutoff_day")
-            if k in checkpoint
-        ):
-            raise ValueError("Mốc checkpoint khác ngày bắt đầu replay")
-        X, Y = (np.array(checkpoint[key], dtype=float, copy=True) for key in ("X", "Y"))
-        if X.ndim != 2 or Y.ndim != 2 or X.shape[1] != Y.shape[1]:
-            raise ValueError("Hai ma trận X và Y phải cùng số chiều ẩn")
-        if not np.isfinite(X).all() or not np.isfinite(Y).all():
-            raise ValueError("Checkpoint có NaN hoặc Inf")
+        # Chỉ dict X,Y thuần của API cũ được xem là đã xác nhận bởi người gọi.
+        # Một tệp qua io.load_model có metadata riêng phải qua đủ các kiểm tra.
+        legacy = not replay["strict_contracts"] and set(checkpoint) == {"X", "Y"}
+        checked = validate_checkpoint(
+            checkpoint,
+            cfg,
+            start,
+            mode,
+            declared_day=start if legacy else None,
+            require_full=not legacy,
+        )
+        check_history_coverage(checked, ev, start)
+        X, Y = (np.array(checked[key], dtype=float, copy=True) for key in ("X", "Y"))
         YtY = Y.T @ Y
 
     stats, demo, timings, digests = {}, {}, {}, {}

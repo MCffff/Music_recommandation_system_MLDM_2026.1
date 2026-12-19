@@ -187,6 +187,12 @@ def main():
         st.warning(
             "ALS đang dùng hàm dự phòng của D. Chưa phải kết quả chính thức. " + ", ".join(refs)
         )
+    if model == "als":
+        origin = manifest.get("als_initialization", {}).get(mode)
+        if origin == "checkpoint":
+            st.caption(f"ALS bắt đầu từ checkpoint đã kiểm tra tại ngày {start}.")
+        elif origin == "train":
+            st.caption(f"ALS được huấn luyện từ lịch sử đến hết ngày {start} trong lần replay này.")
     st.caption(
         "Dữ liệu đã ẩn danh, không có tên bài hát. Chỉ hiển thị track_idx và art_id. "
         "Dấu — cho biết thiếu mã nghệ sĩ. Đây là mô phỏng ngoại tuyến."

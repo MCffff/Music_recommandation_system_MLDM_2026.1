@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import inspect
-import json
 import logging
 import sys
+import zlib
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from uuid import uuid4
+from zipfile import BadZipFile
 
 import numpy as np
 import pandas as pd
@@ -21,6 +23,7 @@ if not __package__:
 
 from src.common.config import REPO_ROOT as ROOT
 from src.common.config import load_config, resolve_path
+from src.pipeline.checkpoint import check_history_coverage, validate_checkpoint
 from src.pipeline.make_demo_data import make_demo_data, save_demo_data
 from src.pipeline.replay import function_info, get_backend, resolve
 from src.pipeline.replay_audit import (
@@ -139,38 +142,49 @@ def _read_splits(cfg, load_events, sample="main"):
     return frames[0] if sample == "dev" else pd.concat(frames, ignore_index=True)
 
 
-def load_checkpoint(cfg, declared_day=None):
-    """Chỉ dùng X,Y khi biết đúng mốc train. Không đoán từ tên als_final."""
+def load_checkpoint(cfg, declared_day=None, *, events=None):
+    """Dùng checkpoint đầy đủ cho replay. Vẫn hỗ trợ đọc riêng định dạng cũ."""
     path = resolve_path(cfg["paths"]["checkpoint"])
     start = cfg["replay"]["replay_start"]
     if not path.is_file():
         LOG.warning("Không có %s. Huấn luyện ALS từ lịch sử đến T=%d.", path, start)
         return None
-    with np.load(path, allow_pickle=False) as raw:
-        meta = json.loads(str(raw["meta_json"].item())) if "meta_json" in raw else {}
-        keys = ("trained_until", "trained_through", "cutoff_day", "T", "train_end")
-        if meta.get("split", meta.get("sample")) == "dev":
-            LOG.warning("Checkpoint dev không dùng cho mẫu chính. Huấn luyện lại.")
-            return None
-        cutoffs = [int(meta[k]) for k in keys if meta.get(k) is not None]
-        cutoffs.extend(int(raw[k].item()) for k in keys if k in raw)
-        cutoff = cutoffs or [declared_day]
-        if any(day != start for day in cutoff):
-            LOG.warning(
-                "Checkpoint có mốc %s, cần %d. Huấn luyện lại từ lịch sử an toàn.", cutoff, start
+    try:
+        with np.load(path, allow_pickle=False) as raw:
+            checkpoint = validate_checkpoint(
+                raw,
+                cfg,
+                start,
+                cfg["model"]["mode"],
+                declared_day=declared_day,
+                require_full=events is not None or cfg["replay"].get("strict_contracts", False),
             )
+    except (
+        OSError,
+        EOFError,
+        BadZipFile,
+        zlib.error,
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ) as exc:
+        LOG.warning("Bỏ qua checkpoint %s (%s). Huấn luyện lại đến T=%d.", path, exc, start)
+        return None
+    if events is not None:
+        try:
+            check_history_coverage(checkpoint, events, start)
+        except ValueError as exc:
+            LOG.warning("Bỏ qua checkpoint %s (%s). Huấn luyện lại đến T=%d.", path, exc, start)
             return None
-        mode = meta.get("mode", meta.get("weight_mode", cfg["model"]["mode"]))
-        if mode != cfg["model"]["mode"]:
-            LOG.warning("Checkpoint mode=%s khác mode chính. Huấn luyện lại.", mode)
-            return None
-        X, Y = raw["X"], raw["Y"]
-        if X.ndim != 2 or Y.ndim != 2 or X.shape[1] != Y.shape[1]:
-            raise ValueError("Checkpoint X,Y sai kích thước")
-        if X.shape[1] != cfg["model"]["f"]:
-            LOG.warning("Sử dụng f=%d từ checkpoint cho mode %s.", X.shape[1], mode)
-        LOG.info("Dùng %s T=%d mode=%s X=%s Y=%s", path, start, mode, X.shape, Y.shape)
-        return {"X": X, "Y": Y}
+    LOG.info(
+        "Đã đọc %s metadata=%s X=%s Y=%s",
+        path,
+        checkpoint["meta"],
+        checkpoint["X"].shape,
+        checkpoint["Y"].shape,
+    )
+    return checkpoint
 
 
 def main(argv=None):
@@ -268,7 +282,7 @@ def main(argv=None):
 
         checkpoint = None
         if include_als and args.split == "main":
-            checkpoint = load_checkpoint(cfg, args.checkpoint_day)
+            checkpoint = load_checkpoint(cfg, args.checkpoint_day, events=ev)
         if include_als and checkpoint is None:
             LOG.info(
                 "Train ALS tạm trên %s đến hết T=%d, không ghi đè als_final.npz",
@@ -303,28 +317,42 @@ def main(argv=None):
             },
         }
 
-        def save_anchor(day, mode, X, Y):
-            folder = outputs / "live" / args.split
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"{mode}_{day}.npz"
-            tmp = path.with_suffix(".tmp.npz")
-            np.savez(tmp, X=X, Y=Y, run_id=run_id, day=day, mode=mode)
-            tmp.replace(path)
-            LOG.info("Đã lưu checkpoint trình diễn %s", path)
+        if include_als:
+            manifest["als_initialization"] = {
+                mode: "checkpoint" if mode == primary and checkpoint is not None else "train"
+                for mode in modes
+            }
+            if checkpoint is not None:
+                manifest["checkpoint_meta"] = checkpoint["meta"]
 
-        samples, history, metrics = make_demo_data(
-            ev,
-            cfg,
-            api,
-            checkpoint=checkpoint,
-            include_als=include_als,
-            modes=modes,
-            count=args.demo_users,
-            split=args.split,
-            on_result=record,
-            on_fit=save_anchor if live else None,
-        )
-        save_demo_data(samples, history, metrics, outputs, primary, manifest=manifest)
+        # Nếu chấm điểm hoặc kiểm tra thất bại, demo đã xuất vẫn dùng được.
+        with TemporaryDirectory(dir=outputs) as tmp:
+
+            def save_anchor(day, mode, X, Y):
+                path = Path(tmp) / f"{mode}_{day}.npz"
+                np.savez(path, X=X, Y=Y, run_id=run_id, day=day, mode=mode)
+
+            samples, history, metrics = make_demo_data(
+                ev,
+                cfg,
+                api,
+                checkpoint=checkpoint,
+                include_als=include_als,
+                modes=modes,
+                count=args.demo_users,
+                split=args.split,
+                on_result=record,
+                on_fit=save_anchor if live else None,
+            )
+            save_demo_data(
+                samples,
+                history,
+                metrics,
+                outputs,
+                primary,
+                manifest=manifest,
+                live_dir=Path(tmp) if live else None,
+            )
         elapsed = perf_counter() - started
         runtime.finish(elapsed)
         LOG.info(

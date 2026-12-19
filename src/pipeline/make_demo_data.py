@@ -129,7 +129,7 @@ def make_demo_data(
     return samples, history, metrics
 
 
-def save_demo_data(samples, history, metrics, outputs, primary, *, manifest=None):
+def save_demo_data(samples, history, metrics, outputs, primary, *, manifest=None, live_dir=None):
     """Ghi xong cả bộ vào thư mục tạm trước khi công bố từng tệp."""
     outputs = Path(outputs)
     outputs.mkdir(parents=True, exist_ok=True)
@@ -153,6 +153,12 @@ def save_demo_data(samples, history, metrics, outputs, primary, *, manifest=None
                 archived = dest / ("archive_" + path.name)
                 archived.write_bytes(path.read_bytes())
                 archived.replace(archive / path.name)
+            if live_dir is not None:
+                folder = outputs / "live" / manifest["split"]
+                folder.mkdir(parents=True, exist_ok=True)
+                for anchor in live_dir.glob("*.npz"):
+                    anchor.replace(folder / anchor.name)
+                    LOG.info("Đã lưu checkpoint trình diễn %s", folder / anchor.name)
         for path in list(dest.iterdir()):
             path.replace(outputs / path.name)
         if manifest is not None:
