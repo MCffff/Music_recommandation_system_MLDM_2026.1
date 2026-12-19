@@ -1,5 +1,5 @@
 # Lưới tham số cho thí nghiệm trên validation (T = 140), đọc bởi scripts/05_run_experiments.py.
-# Theo đề xuất của B (Phần-C-Chính-tiếp.docx, mục 2) kèm các ý kiến của C. B chốt rồi ghi vào
+# Lưới B đã chốt (tài liệu "chốt tham số lưới", 2026-12-19). B ghi vào
 # docs/decision_log.md; sau khi chốt không thêm hay bớt giá trị theo kết quả. Không đụng test.
 
 # Cấu hình gốc; khóa nào bỏ trống lấy từ mục model trong config.yaml (eps = 1, n_iter = 15).
@@ -19,18 +19,18 @@ prelim:
 # 4.3 Ablation: ba chế độ cùng ngân sách, f và lam giữ như base. binary 3 + freq 3 + freq_recency 9 = 15.
 ablation:
   binary:
-    alpha: [1.0, 10.0, 100.0]
+    alpha: [1.0, 10.0, 40.0]
   freq:
-    alpha: [1.0, 10.0, 100.0]
+    alpha: [1.0, 10.0, 40.0]
   freq_recency:
-    alpha: [1.0, 10.0, 100.0]
+    alpha: [1.0, 10.0, 40.0]
     tau: [7.0, 14.0, 30.0]
 
 # 4.5 Độ nhạy: đổi từng tham số một quanh cấu hình đã chọn (chạy sau khi khóa cấu hình).
 sensitivity:
   f: [16, 32, 64, 128]
   lam: [0.01, 0.1, 1.0, 10.0]
-  alpha: [1.0, 10.0, 100.0]
+  alpha: [1.0, 10.0, 40.0]
   tau: [7.0, 14.0, 30.0]
 
 # 4.4 Đường học: J và NDCG@K theo số vòng cho f nhỏ/lớn × lam nhỏ/lớn.
