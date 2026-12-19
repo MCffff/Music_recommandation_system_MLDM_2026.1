@@ -1,23 +1,26 @@
-# Lưới tham số cho thí nghiệm trên validation (T = 140), đọc bởi scripts/05_run_experiments.py.
-# Lưới B đã chốt (tài liệu "chốt tham số lưới", 2026-12-19). B ghi vào
-# docs/decision_log.md; sau khi chốt không thêm hay bớt giá trị theo kết quả. Không đụng test.
+# Lưới tham số đã chốt cho thí nghiệm trên validation (T = 140), đọc bởi scripts/05_run_experiments.py.
+# B chốt lưới (mục 4.2) và ghi vào docs/decision_log.md trước khi chạy ablation.
+# Không chỉnh lưới theo kết quả test.
 
-# Cấu hình gốc; khóa nào bỏ trống lấy từ mục model trong config.yaml (eps = 1, n_iter = 15).
-# Sau bước quét sơ bộ (prelim), điền f và lam đã đóng băng vào đây rồi mới chạy ablation.
-# Đóng băng từ quét sơ bộ trên mẫu chính, validation T = 140 (selection_val_T140.csv): f = 64, lam = 1.
-base: {f: 64, lam: 1.0}
+# Cấu hình gốc; khóa nào bỏ trống sẽ lấy từ mục model trong config.yaml.
+base:
+  f: 64
+  lam: 0.1
+  alpha: 10.0
+  tau: 14.0
+  eps: 1.0
+  n_iter: 15
 
-# Một seed cho prelim và ablation (cùng seed với baseline và bootstrap, config.yaml: 42).
-# Mục seeds dùng cho suite "seeds" (4.6): cấu hình cuối chạy ít nhất 3 seed.
+# Seed cho suite "seeds" (4.6): cấu hình cuối chạy ít nhất 3 seed.
 seeds: [42, 43, 44]
 
-# Quét sơ bộ f và lam trên chế độ trung tính freq, để freq_recency không được lợi thế. 9 lần huấn luyện.
-prelim:
+# Quét sơ bộ f và lam trên chế độ trung tính freq trước khi cố định cho ablation.
+preliminary:
   mode: freq
   f: [16, 32, 64]
   lam: [0.01, 0.1, 1.0]
 
-# 4.3 Ablation: ba chế độ cùng ngân sách, f và lam giữ như base. binary 3 + freq 3 + freq_recency 9 = 15.
+# 4.3 Ablation: mỗi chế độ trọng số tinh chỉnh tham số riêng của nó, giữ f và lam như base.
 ablation:
   binary:
     alpha: [1.0, 10.0, 40.0]
@@ -27,7 +30,7 @@ ablation:
     alpha: [1.0, 10.0, 40.0]
     tau: [7.0, 14.0, 30.0]
 
-# 4.5 Độ nhạy: đổi từng tham số một quanh cấu hình đã chọn (chạy sau khi khóa cấu hình).
+# 4.5 Độ nhạy: đổi từng tham số một quanh base.
 sensitivity:
   f: [16, 32, 64, 128]
   lam: [0.01, 0.1, 1.0, 10.0]

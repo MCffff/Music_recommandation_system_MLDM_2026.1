@@ -514,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
 
     base = ALSConfig.from_mapping({**cfg["model"], **(grid.get("base") or {})})
     seeds = [int(s) for s in grid.get("seeds", [cfg["seed"]])]
-    prelim_cfgs = expand_prelim(base, grid.get("prelim") or {})
+    prelim_cfgs = expand_prelim(base, grid.get("preliminary") or grid.get("prelim") or {})
     ablation_cfgs = expand_ablation(base, grid.get("ablation") or {})
     sensitivity_cfgs = expand_sensitivity(base, grid.get("sensitivity") or {})
 

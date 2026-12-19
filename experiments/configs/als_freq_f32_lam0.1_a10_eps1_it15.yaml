@@ -1,0 +1,13 @@
+config_id: als_freq_f32_lam0.1_a10_eps1_it15
+suite: preliminary
+seed: 42
+T: 140
+split: val
+model:
+  mode: freq
+  f: 32
+  lam: 0.1
+  alpha: 10.0
+  tau: 14.0
+  eps: 1.0
+  n_iter: 15

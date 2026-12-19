@@ -150,7 +150,7 @@ def test_run_experiments_end_to_end(tmp_path):
     grid = {
         "base": {"f": 4, "n_iter": 3, "alpha": 5.0},
         "seeds": [42, 43],
-        "prelim": {"mode": "freq", "f": [2, 4], "lam": [0.1, 1.0]},
+        "preliminary": {"mode": "freq", "f": [2, 4], "lam": [0.1, 1.0]},
         "ablation": {"binary": {"alpha": [1.0, 5.0]}, "freq": {"alpha": [5.0]},
                      "freq_recency": {"alpha": [5.0], "tau": [7.0]}},
         "sensitivity": {"f": [2, 4]},
