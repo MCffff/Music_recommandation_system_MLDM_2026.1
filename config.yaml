@@ -36,7 +36,7 @@ replay:
   T_start: *start
   T_end: *end
   popularity_days: 30
-  retrain: false
+  retrain: true
   # Giới hạn bộ nhớ tạm cho điểm và chỉ số khi xếp hạng theo lô.
   score_memory_mb: 128
   strict_contracts: false
@@ -46,9 +46,9 @@ model: &als
   mode: freq_recency
   modes: [binary, freq, freq_recency]
   f: 64
-  lam: 0.1
-  alpha: 10.0
-  tau: 14.0
+  lam: 1.0
+  alpha: 40.0
+  tau: 7.0
   eps: 1.0
   n_iter: 15
   batch_size: 2048
