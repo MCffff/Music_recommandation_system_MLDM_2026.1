@@ -31,3 +31,11 @@ val,140,als,als_freq_f32_lam0.1_a10_eps1_it15,42,freq,32,0.1,10.0,14.0,1.0,15,33
 val,140,als,als_freq_f32_lam1_a10_eps1_it15,42,freq,32,1.0,10.0,14.0,1.0,15,33562798.78386767,15,56.3
 val,140,als,als_freq_f64_lam0.01_a10_eps1_it15,42,freq,64,0.01,10.0,14.0,1.0,15,29344733.426965263,15,94.82
 val,140,als,als_freq_f64_lam0.1_a10_eps1_it15,42,freq,64,0.1,10.0,14.0,1.0,15,29375866.310113013,15,101.22
+val,140,als,als_freq_recency_f16_lam1_a40_tau7_eps1_it15,42,freq_recency,16,1.0,40.0,7.0,1.0,15,17133873.65233452,15,191.87
+val,140,als,als_freq_recency_f32_lam1_a40_tau7_eps1_it15,42,freq_recency,32,1.0,40.0,7.0,1.0,15,15404163.291024886,15,253.96
+val,140,als,als_freq_recency_f128_lam1_a40_tau7_eps1_it15,42,freq_recency,128,1.0,40.0,7.0,1.0,15,11519282.393002942,15,665.96
+val,140,als,als_freq_recency_f64_lam0.01_a40_tau7_eps1_it15,42,freq_recency,64,0.01,40.0,7.0,1.0,15,13404311.711794412,15,123.66
+val,140,als,als_freq_recency_f64_lam0.1_a40_tau7_eps1_it15,42,freq_recency,64,0.1,40.0,7.0,1.0,15,13425312.356176868,15,130.92
+val,140,als,als_freq_recency_f64_lam10_a40_tau7_eps1_it15,42,freq_recency,64,10.0,40.0,7.0,1.0,15,13767355.587689765,15,243.65
+val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,43,freq_recency,64,1.0,40.0,7.0,1.0,15,13525438.689745586,15,163.63
+val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,44,freq_recency,64,1.0,40.0,7.0,1.0,15,13525371.187469622,15,211.07
