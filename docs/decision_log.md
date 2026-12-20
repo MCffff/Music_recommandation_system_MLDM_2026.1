@@ -33,13 +33,58 @@
 
 ## D · Khóa giao thức replay trước khi mở test
 
-**Bản chờ nhóm xác nhận.** Chỉ chạy khi dòng khóa bên dưới đã được tạo từ commit mã nguồn sau khi gộp C và D. Commit tiếp theo chỉ ghi quyết định vào nhật ký.
+**Nhóm đã xác nhận cấu hình bên dưới.** Chỉ chạy khi dòng khóa bên dưới đã được tạo từ commit mã nguồn sau khi gộp C và D. Commit tiếp theo chỉ ghi quyết định vào nhật ký.
 
-- Mô hình bắt buộc gồm `random`, `recent_popularity`, `pure_repeat`, `als`, `als_rerank`. [CHỜ C XÁC NHẬN: item_knn] dùng `knn_recency_tau7` nếu có. Không dùng NCF trong lượt này.
+- Mô hình bắt buộc gồm `random`, `recent_popularity`, `pure_repeat`, `als`, `als_rerank`. Có thêm `item_knn` dùng `knn_recency_tau7`. Không dùng NCF trong lượt này.
 - ALS dùng `freq_recency`, f = 64, λ = 1, α = 40, τ = 7, ε = 1, 15 vòng, batch_size tối đa 2048. Khởi tạo riêng từ ngày 1–162 cho seed 42, 43, 44. Báo cáo trung bình và độ lệch chuẩn mẫu qua đủ ba seed.
 - `fold_in_retrain` cập nhật người hoạt động sau ngày khởi tạo. Khởi tạo nóng từ Y mỗi 7 ngày, 5 vòng tại T = 169 và 176. Tính lại YᵀY mỗi khi Y thay đổi.
-- N = 20, K = [10, 20], W = 7, T = 162..177. Popularity đếm người nghe khác nhau trong 30 ngày. [XÁC NHẬN repeat_tau = 14.0 vs 7.0] theo baseline của C. [XÁC NHẬN rho = 0.5] hoặc ghi a khi dùng ρᵤ. Tham số thực thi ở dòng khóa.
+- N = 20, K = [10, 20], W = 7, T = 162..177. Popularity đếm người nghe khác nhau trong 30 ngày. repeat_tau = 14 theo baseline của C. ρ cố định = 0.5. Tham số thực thi ở dòng khóa.
 - Random và ALS chấm riêng new/fam, Popularity và Item-kNN chỉ new, Repeat chỉ fam. Rerank chấm cùng một danh sách trên hai nhóm, không bỏ các vị trí của nhóm kia. C nhận thêm danh sách gốc để chấm all nếu đã thống nhất. Không chọn lại theo test. Chỉ chạy lại khi lỗi kỹ thuật có biên bản.
 - Commit toàn repo và cấu hình đã xác nhận
 <!-- D-REPLAY-LOCK -->
-[ĐIỀN SAU KHI MERGE origin/C/feat/final-val VÀ PR CUỐI CỦA D]
+```json
+{
+  "code_commit": "19aff00b98f654c300212fe0979006dc06d1d4ca",
+  "models": [
+    "random",
+    "recent_popularity",
+    "pure_repeat",
+    "als",
+    "als_rerank",
+    "item_knn"
+  ],
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "model": {
+    "mode": "freq_recency",
+    "f": 64,
+    "lam": 1.0,
+    "alpha": 40.0,
+    "tau": 7.0,
+    "eps": 1.0,
+    "n_iter": 15,
+    "batch_size": 2048,
+    "retrain_interval": 7,
+    "retrain_iter": 5
+  },
+  "strategy": "fold_in_retrain",
+  "T": [
+    162,
+    177
+  ],
+  "W": 7,
+  "N": 20,
+  "K": [
+    10,
+    20
+  ],
+  "popularity_days": 30,
+  "repeat_tau": 14.0,
+  "rho": 0.5,
+  "a": null,
+  "knn_tau": 7.0
+}
+```
