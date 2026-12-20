@@ -135,6 +135,22 @@ def recommend_popularity(
     return recs
 
 
+def _play_counts(events: pd.DataFrame, T: int, n_users: int, n_items: int) -> sp.csr_matrix:
+    """Play count of each (user, track) up to T as a CSR matrix."""
+    hist = events.loc[events["day_index"] <= T]
+    mat = sp.csr_matrix(
+        (
+            np.ones(len(hist), dtype=np.float64),
+            (hist["user_idx"].to_numpy(dtype=np.int64), hist["track_idx"].to_numpy(dtype=np.int64)),
+        ),
+        shape=(n_users, n_items),
+        dtype=np.float64,
+    )
+    mat.sum_duplicates()
+    mat.sort_indices()
+    return mat
+
+
 def repeat_scores(
     events: pd.DataFrame,
     T: int,
@@ -274,8 +290,16 @@ def recommend_item_knn(
     topn: int = 20,
     valid_items: np.ndarray | AbstractSet[int] | None = None,
     batch_size: int = 1024,
+    weighting: str = "recency",
 ) -> dict[int, list[int]]:
-    """Recommend unseen tracks by cosine similarity to time-decayed user embedding profiles."""
+    """Recommend unseen tracks by cosine similarity to user embedding profiles.
+
+    The profile is a weighted sum of the (L2-normalised) embeddings of tracks heard up to T.
+    ``weighting``: ``"recency"`` (s_uj = sum of exp(-(T - day)/tau), as in freq_recency),
+    ``"freq"`` (play count) or ``"binary"`` (1 per heard track).
+    """
+    if weighting not in ("recency", "freq", "binary"):
+        raise ValueError(f"weighting must be recency, freq or binary, got {weighting!r}")
     if topn < 1:
         raise ValueError(f"topn must be >= 1, got {topn}")
     if batch_size < 1:
@@ -301,6 +325,11 @@ def recommend_item_knn(
         max_uid = max(max_uid, int(events["user_idx"].max()) + 1)
 
     weights_csr = repeat_scores(events, T, tau, max_uid, n_items)
+    if weighting == "freq":
+        weights_csr = _play_counts(events, T, max_uid, n_items)
+    elif weighting == "binary":
+        weights_csr = weights_csr.copy()
+        weights_csr.data[:] = 1.0
     seen_map = _history_by_user(events, T)
 
     recs: dict[int, list[int]] = {}

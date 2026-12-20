@@ -12,6 +12,14 @@ base:
   eps: 1.0
   n_iter: 15
 
+# Cấu hình ứng viên cuối, chọn theo quy tắc đã chốt từ ablation (selection_val_T140.csv):
+# freq_recency, alpha = 40, tau = 7 (cùng f, lam của base). Là tâm của độ nhạy, nhiều seed và
+# đường học. B xác nhận khi khóa cấu hình (ngày 9).
+final:
+  mode: freq_recency
+  alpha: 40.0
+  tau: 7.0
+
 # Seed cho suite "seeds" (4.6): cấu hình cuối chạy ít nhất 3 seed.
 seeds: [42, 43, 44]
 
@@ -47,3 +55,16 @@ curves:
     - {f: 128, lam: 0.01}
     - {f: 16, lam: 10.0}
     - {f: 128, lam: 10.0}
+
+# [N] Đánh giá ALS cộng rerank (src/rec/rerank.py của A) trên validation, quanh cấu hình final.
+# rho: tỷ lệ bài quen trong N bài (0 = chỉ ALS bài mới, 1 = chỉ Nghe lặp); shrink_a: độ co của
+# rho_u riêng từng người về tỷ lệ nghe lặp chung. A chọn rho từ bảng này.
+rerank:
+  rhos: [0.0, 0.3, 0.5, 0.7, 1.0]
+  shrink_a: [10.0, 100.0]
+
+# [T] Item-kNN (nhóm bài mới): hồ sơ người dùng = tổng embedding các bài đã nghe theo trọng số;
+# gợi ý bài chưa nghe gần hồ sơ nhất (cosine). Lưới gồm mọi lựa chọn của mô hình: 5 cấu hình.
+item_knn:
+  weighting: [binary, freq]
+  recency_tau: [7.0, 14.0, 30.0]
