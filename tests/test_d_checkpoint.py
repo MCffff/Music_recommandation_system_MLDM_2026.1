@@ -61,7 +61,7 @@ def save(case, **overrides):
         {"seed": 7},
         {"lam": 2.0},
         {"alpha": 1.0},
-        {"tau": 7.0},
+        {"tau": 3.0},
         {"eps": 2.0},
         {"n_iter": 1},
         {"f": 8},
@@ -71,6 +71,8 @@ def save(case, **overrides):
 )
 def test_incompatible_metadata_is_rejected_even_with_day_override(case, change):
     cfg, _, ev = case
+    if "tau" in change:
+        change = {"tau": float(cfg["model"]["tau"]) + 1.0}
     save(case, **change)
     assert cli.load_checkpoint(cfg, declared_day=162, events=ev) is None
 

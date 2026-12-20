@@ -102,3 +102,79 @@ def check_history_coverage(checkpoint, events, start):
         largest = np.max(events[column].to_numpy(), where=observed, initial=0)
         if largest >= len(checkpoint[name]):
             raise ValueError(f"{name} thiếu hàng cho {column}={largest} tại T={start}")
+
+
+def seed_path(cfg):
+    """Không tự dùng lại als_final.npz thiếu seed."""
+    from src.common.config import resolve_path
+
+    return resolve_path(cfg["paths"]["checkpoint"]).with_name(f"als_final_seed{cfg['seed']}.npz")
+
+
+def read_seed(cfg, history, shape):
+    """Chỉ nhận đủ siêu tham số và kích thước id_maps của mẫu chính."""
+    import zlib
+    from zipfile import BadZipFile
+
+    path = seed_path(cfg)
+    try:
+        with np.load(path, allow_pickle=False) as raw:
+            fields = list(_fields(raw))
+            if "f" not in dict(fields):
+                raise ValueError("Thiếu f")
+            if len({v for k, v in fields if k == "split"}) > 1:
+                raise ValueError("Các khai báo split mâu thuẫn")
+            data = validate_checkpoint(
+                raw, cfg, cfg["time"]["val_end"], cfg["model"]["mode"], require_full=True
+            )
+            provenance = "B/external"
+            if "meta_json" in raw:
+                provenance = json.loads(raw["meta_json"].item()).get("source", provenance)
+        check_history_coverage(data, history, cfg["time"]["val_end"])
+        if (len(data["X"]), len(data["Y"])) != tuple(shape):
+            raise ValueError("Kích thước X/Y khác id_maps.json")
+    except (
+        OSError,
+        EOFError,
+        BadZipFile,
+        zlib.error,
+        KeyError,
+        ValueError,
+        TypeError,
+        OverflowError,
+    ) as exc:
+        raise RuntimeError(
+            f"Checkpoint {path.name} thiếu hoặc không hợp lệ ({exc}). "
+            "Giữ tệp lỗi riêng. Dùng --prepare-checkpoints --train-missing nếu thiếu."
+        ) from exc
+    return data, provenance
+
+
+def prepare_seed(cfg, api, history, shape, workers, train_missing):
+    """Tạo đúng một seed, không ghi đè checkpoint đã giao, kể cả khi lỗi."""
+    from threadpoolctl import threadpool_limits
+
+    path = seed_path(cfg)
+    day = cfg["time"]["val_end"]
+    if history.empty or history.day_index.max() > day:
+        raise ValueError("Checkpoint chỉ nhận lịch sử train + val")
+    if path.exists() or not train_missing:
+        return read_seed(cfg, history, shape)
+    opts = cfg["model"]
+    with threadpool_limits(limits=1, user_api="blas"):
+        C = api.compute_confidence(
+            history, day, opts["mode"], opts["alpha"], opts["tau"], opts["eps"], *shape
+        )
+        X, Y, _ = api.train_als(
+            C, opts["f"], opts["lam"], n_iter=opts["n_iter"], seed=cfg["seed"], n_workers=workers
+        )
+        gram = Y.T @ Y
+        if not np.isfinite(gram).all():
+            raise ValueError("YtY không hữu hạn")
+    meta = {k: opts[k] for k in (*_PARAMETERS, "mode")}
+    meta.update(T=day, cutoff_day=day, split="train+val", seed=cfg["seed"], source="D/train_als")
+    validate_checkpoint({"X": X, "Y": Y, "meta": meta}, cfg, day, opts["mode"], require_full=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as f:
+        np.savez(f, X=X, Y=Y, meta_json=json.dumps(meta))
+    return read_seed(cfg, history, shape)

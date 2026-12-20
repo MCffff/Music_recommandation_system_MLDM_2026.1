@@ -231,3 +231,125 @@ def test_demo_export_all_days_modes_and_users(cfg, tmp_path):
         assert table.loc[table.n_users > 0, "value"].between(0, 1).all()
         assert table.loc[table.n_users == 0, "value"].isna().all()
         pd.testing.assert_frame_equal(table, metrics[mode], check_exact=False)
+
+
+def test_official_all_models_16_days_and_handoff(cfg, tmp_path):
+    from src.eval.evaluate import evaluate_recommendations
+    from src.eval.experiments import als_recommendations
+    from src.models.baselines import (
+        recommend_popularity,
+        recommend_random,
+        recommend_repeat,
+    )
+    from src.pipeline.handoff import load_recommendations
+    from src.pipeline.ranking import DEFAULT_MODELS
+    from src.pipeline.replay import run_models
+    from src.rec.rerank import rerank
+
+    cfg["replay"]["strict_contracts"] = True
+    ev = events(
+        [(j % 3, j, 140) for j in range(45)] + [(d % 3, d % 45, d) for d in range(162, 185)]
+    )
+    api = get_backend(strict=True)
+    users = [0, 1, 2, 3]
+    models = (*DEFAULT_MODELS, "item_knn")
+    kw = {"api": api, "embeddings": np.random.default_rng(31).normal(size=(45, 8))}
+    first = run_models(ev, models, cfg, users, directory=tmp_path, **kw)
+    second = run_models(ev, models, cfg, users, **kw)
+    for name in models:
+        assert first[name].rank_digests == second[name].rank_digests
+        pd.testing.assert_frame_equal(first[name].metrics, second[name].metrics, check_exact=True)
+        assert {t for t, v in first[name].timings.items() if v["retrained"]} == (
+            {169, 176} if name in ("als", "als_rerank") else set()
+        )
+    assert len(list(tmp_path.rglob("*.npz"))) == 16 * len(models)
+
+    def read(name, day=162):
+        return load_recommendations(tmp_path / "seed42" / name / f"T{day}.npz")
+
+    for day in range(162, 178):
+        mixed = read("als_rerank", day)
+        for u, items in mixed.items():
+            assert len(set(items)) == len(items) == 20
+            assert items == rerank(
+                read("als", day)["new"][u], read("pure_repeat", day)["fam"][u], 0.5, N=20
+            )
+    hist = ev.loc[ev.day_index <= 162]
+    catalog = np.arange(45)
+    assert read("pure_repeat")["fam"] == recommend_repeat(hist, 162, users, 14, 4, 45)
+    assert read("recent_popularity")["new"] == recommend_popularity(
+        hist, 162, users, 45, valid_items=catalog
+    )
+    for group in ("new", "fam"):
+        assert read("random")[group] == recommend_random(
+            hist, 162, users, 45, valid_items=catalog, group=group
+        )
+    opts = cfg["model"]
+    C = api.compute_confidence(
+        hist, 162, opts["mode"], opts["alpha"], opts["tau"], opts["eps"], 4, 45
+    )
+    X, Y, _ = api.train_als(C, opts["f"], opts["lam"], n_iter=opts["n_iter"], seed=42)
+    assert read("als") == als_recommendations(
+        X, Y, C, users, users, catalog, read("recent_popularity")["new"][3]
+    )
+    new, fam = api.build_targets(ev, 162, W=7)
+    for model in models:
+        summary, _ = evaluate_recommendations(
+            read(model),
+            new,
+            fam,
+            model=model,
+            config_id="unit",
+            seed=42,
+            split="test",
+            T=162,
+            n_boot=5,
+        )
+        metrics = first[model].metrics
+        for row in summary.itertuples():
+            if row.metric.startswith(("Recall", "NDCG")):
+                value = metrics.loc[
+                    (metrics["T"] == 162)
+                    & (metrics.group == row.group)
+                    & (metrics.metric == row.metric),
+                    "value",
+                ].item()
+                assert value == pytest.approx(row.value)
+
+
+@pytest.mark.parametrize(
+    "model,step",
+    [
+        ("random", "recommend_random"),
+        ("pure_repeat", "rank_familiar_from_scores"),
+        ("als_rerank", "compute_user_rhos"),
+        ("item_knn", "recommend_item_knn"),
+        ("recent_popularity", "recommend_popularity"),
+    ],
+)
+def test_missing_additional_real_step_stops_before_data(cfg, model, step):
+    cfg["replay"]["strict_contracts"] = True
+    cfg["rerank"]["a"] = 10.0
+    api = get_backend(strict=True)
+    setattr(api, step, None)
+    with pytest.raises(RuntimeError, match=step):
+        run_replay(pd.DataFrame(), model, cfg, [0], api=api)
+
+
+@pytest.mark.parametrize(
+    "strategy,folds,retrains",
+    [("no_update", 0, 0), ("daily_fold_in", 15, 0), ("fold_in_retrain", 15, 2)],
+)
+def test_update_strategy_and_gram_after_retrain(cfg, strategy, folds, retrains):
+    api = get_backend(strict=True)
+    old = api.fold_in
+
+    def checked(Y, *args, YtY=None, **kwargs):
+        np.testing.assert_allclose(YtY, Y.T @ Y, atol=1e-12)
+        return old(Y, *args, YtY=YtY, **kwargs)
+
+    api.fold_in = checked
+    ev = events([(i % 4, i, 130) for i in range(33)] + [(0, t % 30, t) for t in range(140, 163)])
+    r = run_replay(ev, "als_rerank", cfg, range(4), 140, 155, api=api, strategy=strategy)
+    assert sum(t["fold_in"] for t in r.timings.values()) == folds
+    assert sum(t["retrained"] for t in r.timings.values()) == retrains

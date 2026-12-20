@@ -172,3 +172,45 @@ def save_demo_data(samples, history, metrics, outputs, primary, *, manifest=None
         len(metrics[primary]),
         outputs,
     )
+
+
+def final_sample(events, cfg, count=30):
+    """Chốt người minh họa chỉ từ lịch sử trước ngày test. Không xem trúng/trượt."""
+    start = cfg["replay"]["replay_start"]
+    past = events.loc[events.day_index <= start]
+    stats = past.groupby("user_idx").agg(
+        n=("track_idx", "size"), unique=("track_idx", "nunique"), days=("day_index", "nunique")
+    )
+    stats = stats[
+        (stats.n >= cfg["demo"]["min_events"]) & (stats.days >= cfg["demo"]["min_active_days"])
+    ].copy()
+    if not 20 <= count <= 50 or len(stats) < count:
+        raise ValueError(f"Cần 20–50 người demo đủ lịch sử. Hiện có {len(stats)} người.")
+    rng = np.random.default_rng(cfg["seed"])
+    stats["rate"] = 1 - stats.unique / stats.n
+    stats["tie"] = rng.random(len(stats))
+    pools = np.array_split(stats.sort_values(["rate", "tie"]).index.to_numpy(), 3)
+    groups = {}
+    for i, label in enumerate(("Thấp", "Trung bình", "Cao")):
+        chosen = rng.choice(pools[i], size=count // 3 + int(i < count % 3), replace=False)
+        groups.update({int(u): label for u in chosen})
+    return groups
+
+
+def publish_final(events, cfg, groups, results, metrics, output, manifest, live):
+    mode = cfg["model"]["mode"]
+    samples = {str(u): {} for u in groups}
+    for model, result in results.items():
+        for day, by_user in result.demo.items():
+            for u in groups:
+                samples[str(u)].setdefault(str(day), {})[model] = {mode: by_user[u]}
+    history = events.loc[
+        events.user_idx.isin(groups), ["user_idx", "track_idx", "day_index", "ts"]
+    ].copy()
+    history["repeat_group"] = history.user_idx.map(groups)
+    history["uses_reference"] = False
+    history["data_split"] = "test"
+    history.sort_values(["user_idx", "day_index", "ts"], kind="stable", inplace=True)
+    save_demo_data(
+        samples, history, {mode: metrics}, output, mode, manifest=manifest, live_dir=live
+    )

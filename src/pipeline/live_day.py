@@ -12,6 +12,7 @@ from threadpoolctl import threadpool_limits
 
 from src.common.config import resolve_path
 from src.common.io import load_events
+from src.pipeline.ranking import ALS, check_steps, demo_rows, predict
 from src.pipeline.replay import _pad, _recommend, get_backend
 from src.pipeline.replay_audit import MAIN_SPLITS
 
@@ -29,16 +30,19 @@ def live_day(cfg, manifest, user, day, model, mode):
         last = now
 
     start, split = manifest["start"], manifest["split"]
-    if not start <= day <= manifest["end"] or split not in ("dev", "main"):
+    if not start <= day <= manifest["end"] or split not in ("dev", "main", "test"):
         raise ValueError("Ngày hoặc mẫu ngoài phạm vi trình diễn")
     if mode not in ("binary", "freq", "freq_recency") or mode not in manifest["modes"]:
         raise ValueError("Mode chưa có trong lần chạy này")
-    if model not in manifest["models"] or model not in ("als", "popularity"):
+    if model not in manifest["models"] or model not in ("als", "als_rerank", "popularity"):
         raise ValueError("Chưa xuất mô hình này")
     cfg = deepcopy(cfg)
     params = manifest["parameters"]
     opts = cfg["model"] = params["model"]
     cfg["rerank"]["rho"] = params["rho"]
+    cfg["rerank"]["a"] = params.get("a")
+    cfg["replay"]["repeat_tau"] = params.get("repeat_tau", 14.0)
+    cfg["replay"]["strict_contracts"] = split == "test" or cfg["replay"]["strict_contracts"]
     cfg["eval"]["N"] = params["N"]
     cfg["replay"]["popularity_days"] = params["popularity_days"]
     cfg["replay"]["score_memory_mb"] = params.get(
@@ -52,7 +56,7 @@ def live_day(cfg, manifest, user, day, model, mode):
         raise RuntimeError("Các hàm đã thay đổi. Xuất lại demo để dùng cùng phiên bản.")
     X = Y = C = None
     anchor = start
-    if model == "als":
+    if model in ALS:
         if not manifest["live_cache"]:
             raise FileNotFoundError(
                 "Chưa lưu checkpoint trực tiếp. Chạy script 06 với --live-cache."
@@ -75,6 +79,8 @@ def live_day(cfg, manifest, user, day, model, mode):
 
     frames = []
     for name in ("dev",) if split == "dev" else MAIN_SPLITS:
+        if name == "test" and day <= cfg["time"]["val_end"]:
+            continue
         frame = api.load_events(name)
         frames.append(frame.loc[frame.day_index <= day, ["user_idx", "track_idx", "day_index"]])
         del frame
@@ -86,7 +92,7 @@ def live_day(cfg, manifest, user, day, model, mode):
     n_items = int(history.track_idx.max()) + 1
     users = np.array([user], dtype=np.int64)
     step("Đọc và lọc lịch sử")
-    if model == "als":
+    if model in ALS:
         n_users, n_items = max(n_users, len(X)), max(n_items, len(Y))
         X, Y = _pad(X, n_users), _pad(Y, n_items)
         users = np.union1d(history.user_idx.unique().astype(np.int64), users)
@@ -109,9 +115,29 @@ def live_day(cfg, manifest, user, day, model, mode):
                 Y, weights.indices[a:b], weights.data[a:b], opts["lam"], YtY=Y.T @ Y
             )
             step(f"Fold-in T={active_day}")
-    _, demo = _recommend(
-        users, {user}, history, day, n_users, n_items, cfg, api, X, Y, C, focus_user=user
-    )
+    if api.reference_functions:
+        _, demo = _recommend(
+            users, {user}, history, day, n_users, n_items, cfg, api, X, Y, C, focus_user=user
+        )
+    else:
+        check_steps(api, [model], cfg)
+        if split == "test":
+            users = np.arange(manifest["shape"][0], dtype=np.int64)
+        ranked, _ = predict(
+            history,
+            day,
+            users,
+            [model],
+            cfg,
+            api,
+            (n_users, n_items),
+            X=X,
+            Y=Y,
+            C=C,
+            focus_user=user,
+        )
+        heard = set(history.loc[history.user_idx == user, "track_idx"])
+        demo = {user: demo_rows(ranked[model], int(np.searchsorted(users, user)), heard)}
     step("Tính điểm và xếp hạng")
     times["Tổng"] = (perf_counter() - started) * 1000
     return demo[user], times
