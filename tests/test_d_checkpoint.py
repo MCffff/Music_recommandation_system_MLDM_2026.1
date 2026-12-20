@@ -61,7 +61,7 @@ def save(case, **overrides):
         {"seed": 7},
         {"lam": 2.0},
         {"alpha": 1.0},
-        {"tau": 7.0},
+        {"tau": 3.0},
         {"eps": 2.0},
         {"n_iter": 1},
         {"f": 8},

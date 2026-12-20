@@ -123,14 +123,16 @@ def expand_prelim(base: ALSConfig, grid: Mapping[str, Any]) -> list[ALSConfig]:
     """
     if not grid:
         return []
-    unknown = set(grid) - {"mode", "f", "lam"}
+    unknown = set(grid) - {"mode", "f", "lam", "alpha", "tau"}
     if unknown:
         raise ValueError(f"Unknown prelim keys: {sorted(unknown)}")
     mode = str(grid.get("mode", "freq"))
     fs = grid.get("f", [base.f])
     lams = grid.get("lam", [base.lam])
+    # alpha, tau: giá trị cố định cho quét sơ bộ, để base đổi sau này không làm đổi lưới đã chạy.
+    fixed = {k: grid[k] for k in ("alpha", "tau") if k in grid}
     return _dedupe(
-        ALSConfig.from_mapping({**base.to_dict(), "mode": mode, "f": f, "lam": lam})
+        ALSConfig.from_mapping({**base.to_dict(), **fixed, "mode": mode, "f": f, "lam": lam})
         for f in fs
         for lam in lams
     )

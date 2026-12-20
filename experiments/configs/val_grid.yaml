@@ -3,12 +3,13 @@
 # Không chỉnh lưới theo kết quả test.
 
 # Cấu hình gốc; khóa nào bỏ trống sẽ lấy từ mục model trong config.yaml.
-# f và lam đóng băng theo quét sơ bộ trên mẫu chính (selection_val_T140.csv, stage prelim): f = 64, lam = 1.
+# f và lam đóng băng theo quét sơ bộ (f = 64, lam = 1.0); alpha = 40.0, tau = 7.0 là ứng viên tốt nhất từ ablation.
 base:
+  mode: freq_recency
   f: 64
   lam: 1.0
-  alpha: 10.0
-  tau: 14.0
+  alpha: 40.0
+  tau: 7.0
   eps: 1.0
   n_iter: 15
 
@@ -26,6 +27,8 @@ seeds: [42, 43, 44]
 # Quét sơ bộ f và lam trên chế độ trung tính freq trước khi cố định cho ablation.
 preliminary:
   mode: freq
+  alpha: 10.0  # giá trị đã dùng khi chạy (decision_log 2026-12-19), cố định dù base đổi
+  tau: 14.0
   f: [16, 32, 64]
   lam: [0.01, 0.1, 1.0]
 

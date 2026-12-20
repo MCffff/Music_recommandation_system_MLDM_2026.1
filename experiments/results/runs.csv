@@ -39,3 +39,16 @@ val,140,als,als_freq_recency_f64_lam0.1_a40_tau7_eps1_it15,42,freq_recency,64,0.
 val,140,als,als_freq_recency_f64_lam10_a40_tau7_eps1_it15,42,freq_recency,64,10.0,40.0,7.0,1.0,15,13767355.587689765,15,243.65
 val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,43,freq_recency,64,1.0,40.0,7.0,1.0,15,13525438.689745586,15,163.63
 val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,44,freq_recency,64,1.0,40.0,7.0,1.0,15,13525371.187469622,15,211.07
+val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,42,freq_recency,64,1.0,40.0,7.0,1.0,15,13528939.44242079,15,740.42
+val,140,als,als_freq_recency_f16_lam1_a40_tau7_eps1_it15,42,freq_recency,16,1.0,40.0,7.0,1.0,15,17133873.65233452,15,114.02
+val,140,als,als_freq_recency_f32_lam1_a40_tau7_eps1_it15,42,freq_recency,32,1.0,40.0,7.0,1.0,15,15404163.291024886,15,64.44
+val,140,als,als_freq_recency_f128_lam1_a40_tau7_eps1_it15,42,freq_recency,128,1.0,40.0,7.0,1.0,15,11519282.393002942,15,210.51
+val,140,als,als_freq_recency_f64_lam0.01_a40_tau7_eps1_it15,42,freq_recency,64,0.01,40.0,7.0,1.0,15,13404311.711794412,15,103.17
+val,140,als,als_freq_recency_f64_lam0.1_a40_tau7_eps1_it15,42,freq_recency,64,0.1,40.0,7.0,1.0,15,13425312.356176868,15,104.12
+val,140,als,als_freq_recency_f64_lam10_a40_tau7_eps1_it15,42,freq_recency,64,10.0,40.0,7.0,1.0,15,13767355.587689765,15,104.11
+val,140,als,als_freq_recency_f64_lam1_a1_tau7_eps1_it15,42,freq_recency,64,1.0,1.0,7.0,1.0,15,5990022.155757549,15,104.57
+val,140,als,als_freq_recency_f64_lam1_a10_tau7_eps1_it15,42,freq_recency,64,1.0,10.0,7.0,1.0,15,8393972.443203777,15,106.23
+val,140,als,als_freq_recency_f64_lam1_a40_tau14_eps1_it15,42,freq_recency,64,1.0,40.0,14.0,1.0,15,19181579.31081239,15,107.31
+val,140,als,als_freq_recency_f64_lam1_a40_tau30_eps1_it15,42,freq_recency,64,1.0,40.0,30.0,1.0,15,29639830.80508404,15,105.88
+val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,43,freq_recency,64,1.0,40.0,7.0,1.0,15,13525438.689745586,15,104.41
+val,140,als,als_freq_recency_f64_lam1_a40_tau7_eps1_it15,44,freq_recency,64,1.0,40.0,7.0,1.0,15,13525371.187469622,15,107.85
