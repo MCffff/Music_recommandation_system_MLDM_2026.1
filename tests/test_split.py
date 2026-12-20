@@ -208,3 +208,8 @@ def test_processed_embeddings_file() -> None:
     assert np.isfinite(emb).all()
     norms = np.linalg.norm(emb, axis=1)
     assert np.allclose(norms, 1.0, atol=1e-5)
+
+    id_maps_path = PROCESSED_DIR / "id_maps.json"
+    if id_maps_path.is_file():
+        id_maps = load_id_maps()
+        assert emb.shape[0] == id_maps["n_items"] == len(id_maps["idx_to_track_id"]) == 50_000
