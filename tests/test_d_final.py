@@ -136,6 +136,9 @@ def test_official_val_cli_without_test_or_dev(small, tmp_path):
         ["--train-missing"],
         ["--model", "als"],
         ["--rho", "0.7"],
+        ["--rerank-mode", "fixed"],
+        ["--rerank-a", "100"],
+        ["--rho-a", "100"],
         ["--no-retrain"],
     ],
 )
@@ -146,3 +149,66 @@ def test_forbidden_test_overrides_precede_io(small, tmp_path, flags, monkeypatch
     monkeypatch.setattr(cli, "_read_splits", lambda *a: pytest.fail("Không được đọc sự kiện"))
     with pytest.raises(ValueError):
         cli.main(["--official", "--split", "test", *flags])
+
+
+@pytest.mark.parametrize("flag", ["--rerank-a", "--rho-a"])
+def test_personalized_cli_aliases_without_data(small, monkeypatch, flag):
+    cli = import_module("scripts.06_run_replay")
+    cfg, _ = small
+    cfg["rerank"].update(mode="fixed", prior=0.25)
+    monkeypatch.setattr(cli, "load_config", lambda *a: cfg)
+    monkeypatch.setattr(cli, "_read_splits", lambda *a: pytest.fail("Không được đọc sự kiện"))
+    cli.main(["--official", "--split", "val", "--check", flag, "100"])
+    assert cfg["rerank"]["mode"] == "personalized"
+    assert cfg["rerank"]["a"] == 100 and cfg["rerank"]["prior"] == 0.25
+    log = Path(cfg["paths"]["outputs"]) / "replay.log"
+    assert "src.rec.rerank.compute_user_rhos" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--rerank-mode", "personalized", "--rho", "0.5"],
+        ["--rerank-mode", "fixed", "--rerank-a", "100"],
+        ["--rerank-mode", "personalized"],
+        ["--rerank-mode", "fixed", "--seal"],
+        ["--rerank-a", "nan"],
+    ],
+)
+def test_reject_ambiguous_rerank_flags(small, monkeypatch, flags):
+    cli = import_module("scripts.06_run_replay")
+    cfg, _ = small
+    monkeypatch.setattr(cli, "load_config", lambda *a: cfg)
+    monkeypatch.setattr(cli, "_read_splits", lambda *a: pytest.fail("Không được đọc sự kiện"))
+    with pytest.raises(ValueError, match="rerank|personalized"):
+        cli.main(["--official", "--split", "val", *flags])
+
+
+def test_personalized_ranking_and_pure_als_are_separate(small, monkeypatch):
+    from src.pipeline.replay import run_models, run_replay
+
+    cfg, ev = small
+    cfg["replay"].update(strict_contracts=True, split="val")
+    cfg["rerank"].update(mode="fixed", rho=0.5, a=100, prior=0.25)
+    api = get_backend(strict=True)
+    original = api.compute_user_rhos
+    calls = []
+
+    def observe(history, T, **kw):
+        assert history.day_index.max() <= T
+        calls.append((T, kw["a"], kw["prior"]))
+        return original(history, T, **kw)
+
+    monkeypatch.setattr(api, "compute_user_rhos", observe)
+    args = (cfg, range(36), 140, 140)
+    models = ["als", "als_rerank"]
+    fixed = run_models(ev, models, *args, api=api)
+    assert not calls
+    cfg["rerank"]["mode"] = "personalized"
+    personal = run_models(ev, models, *args, api=api)
+    assert calls == [(140, 100, 0.25)]
+    assert fixed["als"].rank_digests == personal["als"].rank_digests
+    assert fixed["als_rerank"].rank_digests != personal["als_rerank"].rank_digests
+    wrapper = run_replay(ev, "als", *args, api=api)
+    assert wrapper.demo == personal["als_rerank"].demo
+    assert set(wrapper.metrics.model) == {"als"}

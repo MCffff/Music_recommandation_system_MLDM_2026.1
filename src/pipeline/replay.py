@@ -26,6 +26,7 @@ from threadpoolctl import threadpool_limits
 from src.pipeline.checkpoint import check_history_coverage, validate_checkpoint
 from src.pipeline.handoff import as_dict, read_day, write_day
 from src.pipeline.ranking import ALS, EXTRA, MODELS, check_steps, demo_rows, predict
+from src.pipeline.ranking import resolve_rerank_settings as _resolve_rerank_settings
 
 LOG = logging.getLogger(__name__)
 METRIC_COLUMNS = [
@@ -291,6 +292,27 @@ def _pad(matrix, rows):
     return np.pad(matrix, ((0, rows - len(matrix)), (0, 0)))
 
 
+def _compute_personalized_rhos(history, T, a, prior, target_users):
+    """Tính rho_u chỉ từ lịch sử day_index <= T (ưu tiên hàm thật của A)."""
+    fn = resolve("src.rec.rerank", "compute_user_rhos")
+    if callable(fn):
+        return fn(history, T, a=a, prior=prior, users=target_users)
+    hist = history.loc[history["day_index"] <= T, ["user_idx", "track_idx"]]
+    rhos = {}
+    if len(hist) > 0:
+        grouped = hist.groupby("user_idx")["track_idx"]
+        n_listens = grouped.size()
+        n_repeats = n_listens - grouped.nunique()
+        for u, rep, total in zip(
+            n_listens.index.to_numpy(),
+            n_repeats.to_numpy(),
+            n_listens.to_numpy(),
+        ):
+            denom = float(total) + a
+            rhos[int(u)] = prior if denom == 0.0 else float((float(rep) + a * prior) / denom)
+    return {int(u): rhos.get(int(u), prior) for u in target_users}
+
+
 def _recommend(
     users,
     demo_users,
@@ -348,6 +370,12 @@ def _recommend(
         if C.indptr[u] == C.indptr[u + 1]:
             samples[u] = _details(popular, set(), popularity)
 
+    rerank_mode, fixed_rho, rerank_a, rerank_prior = _resolve_rerank_settings(cfg)
+    user_rhos = None
+    if rerank_mode == "personalized" and len(warm) > 0:
+        target_users = [int(focus_user)] if focus_user is not None else users[warm].tolist()
+        user_rhos = _compute_personalized_rhos(history, T, rerank_a, rerank_prior, target_users)
+
     # Hạn chế bộ nhớ cho ma trận điểm theo lô.
     budget = cfg["replay"]["score_memory_mb"] * 1024**2
     batch_size = min(opts["batch_size"], max(1, budget // max(1, 24 * len(catalog))))
@@ -380,7 +408,8 @@ def _recommend(
                 for j in _top(weight, N)
                 if idx[j] in heard and np.isfinite(weight[j])
             }
-            order = api.rerank(list(new), list(fam), cfg["rerank"]["rho"], N=N)
+            rho_u = fixed_rho if rerank_mode == "fixed" else user_rhos.get(u, rerank_prior)
+            order = api.rerank(list(new), list(fam), rho_u, N=N)
             order = [int(item) for item in order]
             all_scores = {**new, **fam}
             if (
@@ -453,8 +482,9 @@ def _settings(cfg, start, end, mode, strategy):
         raise ValueError(f"Chế độ không được hỗ trợ: {mode}")
     if strategy not in ("no_update", "daily_fold_in", "fold_in_retrain"):
         raise ValueError(f"Chiến lược không hợp lệ: {strategy}")
-    if not 0 <= cfg["rerank"]["rho"] <= 1 or opts["retrain_interval"] < 1:
-        raise ValueError("Cần rho trong [0,1] và retrain_interval dương")
+    _resolve_rerank_settings(cfg)
+    if opts["retrain_interval"] < 1:
+        raise ValueError("Cần retrain_interval dương")
     if (
         min(opts[x] for x in ("f", "lam", "tau", "eps", "batch_size", "n_iter", "retrain_iter"))
         <= 0
@@ -685,9 +715,17 @@ def run_replay(
     """Phiên bản một mô hình. Có thể truyền checkpoint theo giao diện cũ."""
     if isinstance(model, Mapping):
         checkpoint, model = model, "als"
-    return run_models(
+    # API một mô hình của A dùng tên "als" cho danh sách trộn khi chọn rerank.mode.
+    # API run_models của D luôn tách hai kết quả als và als_rerank.
+    key = model
+    if model == "als" and "mode" in cfg["rerank"]:
+        if api is None:
+            api = get_backend(strict=cfg["replay"]["strict_contracts"])
+        if not api.reference_functions:
+            key = "als_rerank"
+    result = run_models(
         ev,
-        [model],
+        [key],
         cfg,
         eval_users,
         T_start,
@@ -698,4 +736,7 @@ def run_replay(
         api=api,
         on_fit=on_fit,
         **kwargs,
-    )[model]
+    )[key]
+    if key != model:
+        result.metrics["model"] = model
+    return result

@@ -21,6 +21,31 @@ EXTRA = {
 }
 
 
+def resolve_rerank_settings(cfg):
+    """Đọc cấu hình rerank: 'fixed' (rho cố định) hoặc 'personalized' (rho_u)."""
+    rerank_cfg = cfg["rerank"]
+    # Các cấu hình D cũ có thể chỉ ghi a, còn mode tường minh của A luôn được ưu tiên.
+    default = "personalized" if rerank_cfg.get("a") is not None else "fixed"
+    mode = str(rerank_cfg.get("mode", default))
+    if mode not in ("fixed", "personalized"):
+        raise ValueError(f"rerank.mode không hợp lệ: {mode!r} (chỉ hỗ trợ 'fixed'/'personalized')")
+    if mode == "fixed":
+        rho = float(rerank_cfg["rho"])
+        if not np.isfinite(rho) or not 0.0 <= rho <= 1.0:
+            raise ValueError("Cần rho trong [0,1]")
+        return mode, rho, None, 0.5355
+    raw_a = rerank_cfg.get("a")
+    if raw_a is None:
+        raise ValueError("Chế độ rerank personalized cần hệ số co rerank.a (>= 0)")
+    a = float(raw_a)
+    if not np.isfinite(a) or a < 0.0:
+        raise ValueError(f"rerank.a phải hữu hạn và >= 0, nhận {raw_a!r}")
+    prior = float(rerank_cfg.get("prior", 0.5355))
+    if not np.isfinite(prior) or not 0.0 <= prior <= 1.0:
+        raise ValueError(f"rerank.prior phải hữu hạn và trong [0,1], nhận {prior!r}")
+    return mode, None, a, prior
+
+
 def check_steps(api, models, cfg, *, log=True):
     """Các bước này chỉ bắt buộc khi thực sự dùng. Không có bản thay thế."""
     from src.pipeline.replay import function_info
@@ -32,7 +57,7 @@ def check_steps(api, models, cfg, *, log=True):
         needs.add("recommend_popularity")
     if set(models) & {"als_rerank", "pure_repeat"}:
         needs.add("rank_familiar_from_scores")
-    if "als_rerank" in models and cfg["rerank"].get("a") is not None:
+    if "als_rerank" in models and resolve_rerank_settings(cfg)[0] == "personalized":
         needs.add("compute_user_rhos")
     if "item_knn" in models:
         needs.add("recommend_item_knn")
@@ -197,15 +222,18 @@ def predict(
         times["als"] = perf_counter() - start
     if "als_rerank" in models:
         start = perf_counter()
-        a = cfg["rerank"].get("a")
-        rhos = {} if a is None else api.compute_user_rhos(history, T, a=a, users=users)
+        _, fixed_rho, a, prior = resolve_rerank_settings(cfg)
+        rhos = (
+            None if a is None else api.compute_user_rhos(history, T, a=a, prior=prior, users=users)
+        )
         mixed = np.full_like(new, -1)
         for i, u in enumerate(users):
             if focus_user is not None and u != focus_user:
                 continue
             left, right = new[i], fam[i]
             fresh, familiar = left[left >= 0].tolist(), right[right >= 0].tolist()
-            order = api.rerank(fresh, familiar, rhos.get(int(u), cfg["rerank"]["rho"]), N=n)
+            rho = fixed_rho if rhos is None else rhos[int(u)]
+            order = api.rerank(fresh, familiar, rho, N=n)
             if (
                 len(order) != min(n, len(catalog))
                 or len(set(order)) != len(order)

@@ -39,8 +39,16 @@ def live_day(cfg, manifest, user, day, model, mode):
     cfg = deepcopy(cfg)
     params = manifest["parameters"]
     opts = cfg["model"] = params["model"]
-    cfg["rerank"]["rho"] = params["rho"]
-    cfg["rerank"]["a"] = params.get("a")
+    a = params.get("a", params.get("rerank_a"))
+    cfg["rerank"].update(
+        rho=params["rho"],
+        a=a,
+        mode=params.get("rerank_mode", "personalized" if a is not None else "fixed"),
+        prior=params.get("rerank_prior", 0.5355),
+    )
+    # Bản demo một mô hình của A đặt tên danh sách trộn là "als".
+    if split != "test" and model == "als" and "rerank_mode" in params:
+        model = "als_rerank"
     cfg["replay"]["repeat_tau"] = params.get("repeat_tau", 14.0)
     cfg["replay"]["strict_contracts"] = split == "test" or cfg["replay"]["strict_contracts"]
     cfg["eval"]["N"] = params["N"]

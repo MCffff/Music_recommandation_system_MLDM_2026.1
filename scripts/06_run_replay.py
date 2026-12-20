@@ -26,7 +26,7 @@ from src.common.config import load_config, resolve_path
 from src.pipeline.checkpoint import check_history_coverage, validate_checkpoint
 from src.pipeline.final_run import execute
 from src.pipeline.make_demo_data import make_demo_data, save_demo_data
-from src.pipeline.ranking import MODELS
+from src.pipeline.ranking import MODELS, resolve_rerank_settings
 from src.pipeline.replay import function_info, get_backend, resolve
 from src.pipeline.replay_audit import (
     EVENT_COLUMNS,
@@ -190,6 +190,31 @@ def load_checkpoint(cfg, declared_day=None, *, events=None):
     return checkpoint
 
 
+def _configure_rerank(cfg, args):
+    """Giữ giao diện CLI của A và D. Cấu hình test chỉ lấy từ khóa."""
+    if args.rerank_mode is not None and (args.split == "test" or args.seal):
+        raise ValueError("--rerank-mode chỉ dành cho validation hoặc demo")
+    if args.split == "test" or args.seal:
+        return
+    settings = cfg["rerank"]
+    if args.rerank_mode == "fixed" and args.rho_a is not None:
+        raise ValueError("Chế độ fixed không nhận --rho-a/--rerank-a")
+    if args.rerank_mode == "personalized" and args.rho is not None:
+        raise ValueError("Chế độ personalized không nhận --rho")
+    if args.rho is not None:
+        settings.update(mode="fixed", rho=args.rho)
+    elif args.rho_a is not None:
+        settings.update(mode="personalized", a=args.rho_a)
+    elif args.rerank_mode is not None:
+        settings["mode"] = args.rerank_mode
+    selected, _, a, _ = resolve_rerank_settings(cfg)
+    if selected == "personalized":
+        settings.setdefault("rho", 0.5)
+        settings.update(mode=selected, a=a)
+    else:
+        settings.pop("a", None)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if callable(getattr(stream, "reconfigure", None)):
@@ -230,8 +255,10 @@ def main(argv=None):
     parser.add_argument("--item-knn", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--repeat-tau", type=float)
     rho = parser.add_mutually_exclusive_group()
-    rho.add_argument("--rho", type=float)
-    rho.add_argument("--rho-a", type=float, help="Bật rho_u và đặt hệ số co a")
+    rho.add_argument("--rho", type=float, help="Tỷ lệ bài quen cố định trong [0, 1]")
+    rho.add_argument(
+        "--rho-a", "--rerank-a", dest="rho_a", type=float, help="Bật rho_u và đặt hệ số co a"
+    )
     parser.add_argument("--seal", action="store_true", help="Ghi khóa vào block D, không đọc test")
     parser.add_argument("--retry-reason", help="Mô tả sự cố kỹ thuật của lần test bị lỗi")
     which = parser.add_mutually_exclusive_group()
@@ -251,6 +278,12 @@ def main(argv=None):
         "--live-cache",
         action="store_true",
         help="Lưu các mốc ALS riêng cho nút tính một ngày của Streamlit",
+    )
+    parser.add_argument(
+        "--rerank-mode",
+        choices=("fixed", "personalized"),
+        default=None,
+        help="Chế độ tỷ lệ bài quen khi rerank (ghi đè rerank.mode trong YAML)",
     )
     args = parser.parse_args(argv)
     started = perf_counter()
@@ -285,6 +318,7 @@ def main(argv=None):
     args.split = args.split or ("main" if legacy else "val")
     final = args.split in ("val", "test")
     strict = final or args.strict or cfg["replay"].get("strict_contracts", False)
+    _configure_rerank(cfg, args)
     cfg["replay"]["strict_contracts"] = strict
     with _replay_logging(outputs):
         LOG.info(
@@ -381,6 +415,10 @@ def main(argv=None):
                 "score_memory_mb": replay["score_memory_mb"],
             },
         }
+        if "mode" in cfg["rerank"]:
+            manifest["parameters"]["rerank_mode"] = cfg["rerank"]["mode"]
+            manifest["parameters"]["rerank_a"] = cfg["rerank"].get("a")
+            manifest["parameters"]["rerank_prior"] = cfg["rerank"].get("prior", 0.5355)
 
         if include_als:
             manifest["als_initialization"] = {

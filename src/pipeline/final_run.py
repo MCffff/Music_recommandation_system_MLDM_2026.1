@@ -17,7 +17,7 @@ from src.common.io import load_id_maps
 from src.pipeline import protocol
 from src.pipeline.checkpoint import prepare_seed, read_seed, seed_path
 from src.pipeline.make_demo_data import final_sample, publish_final
-from src.pipeline.ranking import DEFAULT_MODELS, check_steps
+from src.pipeline.ranking import DEFAULT_MODELS, check_steps, resolve_rerank_settings
 from src.pipeline.replay import run_models
 
 LOG = logging.getLogger(__name__)
@@ -50,10 +50,13 @@ def _fingerprint(path):
 
 def _params(cfg):
     replay = cfg["replay"]
+    mode, _, a, prior = resolve_rerank_settings(cfg)
     return {
         "model": cfg["model"],
         "rho": cfg["rerank"]["rho"],
-        "a": cfg["rerank"].get("a"),
+        "a": a,
+        "rerank_mode": mode,
+        "rerank_prior": prior,
         "N": cfg["eval"]["N"],
         "popularity_days": replay["popularity_days"],
         "repeat_tau": replay["repeat_tau"],
@@ -169,7 +172,11 @@ def _settings(cfg, args):
             raise ValueError("Test yêu cầu --official, đủ seed 42 43 44 và chỉ dùng khóa trong Git")
         lock = protocol.read_lock(REPO_ROOT, cfg)
         models = lock["models"]
-        cfg["rerank"].update(rho=lock["rho"] if lock["rho"] is not None else 0.5, a=lock["a"])
+        cfg["rerank"].update(
+            mode="fixed" if lock["a"] is None else "personalized",
+            rho=lock["rho"] if lock["rho"] is not None else 0.5,
+            a=lock["a"],
+        )
         cfg["replay"]["repeat_tau"] = lock["repeat_tau"]
         if "item_knn" in models:
             cfg["replay"]["knn_tau"] = lock["knn_tau"]
@@ -180,16 +187,8 @@ def _settings(cfg, args):
             raise ValueError("Checkpoint final chỉ nhận seed 42, 43, 44")
     start = cfg["time"]["train_end"]
     cfg["replay"].update(replay_start=start, replay_end=cfg["time"]["val_end"] - cfg["eval"]["W"])
-    if args.rho_a is not None and (args.rho_a < 0 or not np.isfinite(args.rho_a)):
-        raise ValueError("rho-a phải hữu hạn và không âm")
     if args.repeat_tau is not None and (args.repeat_tau <= 0 or not np.isfinite(args.repeat_tau)):
         raise ValueError("repeat-tau phải hữu hạn và dương")
-    if args.rho is not None:
-        if not 0 <= args.rho <= 1:
-            raise ValueError("rho phải nằm trong [0,1]")
-        cfg["rerank"]["rho"] = args.rho
-    if args.rho_a is not None:
-        cfg["rerank"]["a"] = args.rho_a
     if args.repeat_tau is not None:
         cfg["replay"]["repeat_tau"] = args.repeat_tau
     models = args.models or ([args.model] if args.model else list(DEFAULT_MODELS))
