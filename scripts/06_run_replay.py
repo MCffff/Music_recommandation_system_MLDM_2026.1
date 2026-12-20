@@ -234,12 +234,36 @@ def main(argv=None):
         action="store_true",
         help="Lưu các mốc ALS riêng cho nút tính một ngày của Streamlit",
     )
+    parser.add_argument(
+        "--rerank-mode",
+        choices=("fixed", "personalized"),
+        default=None,
+        help="Chế độ tỷ lệ bài quen khi rerank (ghi đè rerank.mode trong YAML)",
+    )
+    parser.add_argument(
+        "--rho",
+        type=float,
+        default=None,
+        help="Tỷ lệ bài quen cố định trong [0, 1] (ghi đè rerank.rho trong YAML)",
+    )
+    parser.add_argument(
+        "--rerank-a",
+        type=float,
+        default=None,
+        help="Hệ số co a >= 0 cho chế độ rerank personalized (ghi đè rerank.a trong YAML)",
+    )
     args = parser.parse_args(argv)
     started = perf_counter()
     cfg = load_config(args.config)
     outputs = resolve_path(cfg["paths"]["outputs"])
     if args.retrain is not None:
         cfg["replay"]["retrain"] = args.retrain
+    if args.rerank_mode is not None:
+        cfg["rerank"]["mode"] = args.rerank_mode
+    if args.rho is not None:
+        cfg["rerank"]["rho"] = args.rho
+    if args.rerank_a is not None:
+        cfg["rerank"]["a"] = args.rerank_a
     strict = args.strict or cfg["replay"].get("strict_contracts", False)
     cfg["replay"]["strict_contracts"] = strict
     with _replay_logging(outputs):
@@ -316,6 +340,9 @@ def main(argv=None):
                 "score_memory_mb": replay["score_memory_mb"],
             },
         }
+        if cfg["rerank"].get("mode") == "personalized":
+            manifest["parameters"]["rerank_mode"] = "personalized"
+            manifest["parameters"]["rerank_a"] = cfg["rerank"].get("a")
 
         if include_als:
             manifest["als_initialization"] = {

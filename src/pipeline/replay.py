@@ -315,6 +315,50 @@ def _pad(matrix, rows):
     return np.pad(matrix, ((0, rows - len(matrix)), (0, 0)))
 
 
+def _resolve_rerank_settings(cfg):
+    """Đọc cấu hình rerank: 'fixed' (rho cố định) hoặc 'personalized' (rho_u)."""
+    rerank_cfg = cfg["rerank"]
+    mode = str(rerank_cfg.get("mode", "fixed"))
+    if mode not in ("fixed", "personalized"):
+        raise ValueError(f"rerank.mode không hợp lệ: {mode!r} (chỉ hỗ trợ 'fixed'/'personalized')")
+    if mode == "fixed":
+        rho = float(rerank_cfg["rho"])
+        if not np.isfinite(rho) or not 0.0 <= rho <= 1.0:
+            raise ValueError("Cần rho trong [0,1]")
+        return mode, rho, None, 0.5355
+    raw_a = rerank_cfg.get("a")
+    if raw_a is None:
+        raise ValueError("Chế độ rerank personalized cần hệ số co rerank.a (>= 0)")
+    a = float(raw_a)
+    if not np.isfinite(a) or a < 0.0:
+        raise ValueError(f"rerank.a phải hữu hạn và >= 0, nhận {raw_a!r}")
+    prior = float(rerank_cfg.get("prior", 0.5355))
+    if not np.isfinite(prior) or not 0.0 <= prior <= 1.0:
+        raise ValueError(f"rerank.prior phải hữu hạn và trong [0,1], nhận {prior!r}")
+    return mode, None, a, prior
+
+
+def _compute_personalized_rhos(history, T, a, prior, target_users):
+    """Tính rho_u chỉ từ lịch sử day_index <= T (ưu tiên hàm thật của A)."""
+    fn = resolve("src.rec.rerank", "compute_user_rhos")
+    if callable(fn):
+        return fn(history, T, a=a, prior=prior, users=target_users)
+    hist = history.loc[history["day_index"] <= T, ["user_idx", "track_idx"]]
+    rhos = {}
+    if len(hist) > 0:
+        grouped = hist.groupby("user_idx")["track_idx"]
+        n_listens = grouped.size()
+        n_repeats = n_listens - grouped.nunique()
+        for u, rep, total in zip(
+            n_listens.index.to_numpy(),
+            n_repeats.to_numpy(),
+            n_listens.to_numpy(),
+        ):
+            denom = float(total) + a
+            rhos[int(u)] = prior if denom == 0.0 else float((float(rep) + a * prior) / denom)
+    return {int(u): rhos.get(int(u), prior) for u in target_users}
+
+
 def _recommend(
     users,
     demo_users,
@@ -370,6 +414,12 @@ def _recommend(
         if C.indptr[u] == C.indptr[u + 1]:
             samples[u] = _details(popular, set(), popularity)
 
+    rerank_mode, fixed_rho, rerank_a, rerank_prior = _resolve_rerank_settings(cfg)
+    user_rhos = None
+    if rerank_mode == "personalized" and len(warm) > 0:
+        target_users = [int(focus_user)] if focus_user is not None else users[warm].tolist()
+        user_rhos = _compute_personalized_rhos(history, T, rerank_a, rerank_prior, target_users)
+
     # Hạn chế bộ nhớ cho ma trận điểm theo lô.
     budget = cfg["replay"]["score_memory_mb"] * 1024**2
     batch_size = min(opts["batch_size"], max(1, budget // max(1, 24 * len(catalog))))
@@ -402,7 +452,8 @@ def _recommend(
                 for j in _top(weight, N)
                 if idx[j] in heard and np.isfinite(weight[j])
             }
-            order = api.rerank(list(new), list(fam), cfg["rerank"]["rho"], N=N)
+            rho_u = fixed_rho if rerank_mode == "fixed" else user_rhos.get(u, rerank_prior)
+            order = api.rerank(list(new), list(fam), rho_u, N=N)
             order = [int(item) for item in order]
             all_scores = {**new, **fam}
             if (
@@ -467,8 +518,9 @@ def run_replay(
         raise ValueError("Cần 1 <= K <= N")
     if mode not in ("binary", "freq", "freq_recency"):
         raise ValueError(f"Chế độ không được hỗ trợ: {mode}")
-    if not 0 <= cfg["rerank"]["rho"] <= 1 or opts["retrain_interval"] < 1:
-        raise ValueError("Cần rho trong [0,1] và retrain_interval dương")
+    _resolve_rerank_settings(cfg)
+    if opts["retrain_interval"] < 1:
+        raise ValueError("Cần retrain_interval dương")
     if (
         min(opts[x] for x in ("f", "lam", "tau", "eps", "batch_size", "n_iter", "retrain_iter"))
         <= 0

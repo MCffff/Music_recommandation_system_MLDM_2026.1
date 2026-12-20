@@ -269,3 +269,107 @@ def test_compute_user_rhos_on_dev_data() -> None:
     assert np.isfinite(vals).all()
     assert np.all((vals >= 0.0) & (vals <= 1.0))
     assert 0.2 <= float(vals.mean()) <= 0.8
+
+
+def _make_replay_fixture() -> tuple[dict, pd.DataFrame]:
+    import yaml
+
+    cfg = yaml.safe_load((REPO_ROOT / "config.yaml").read_text(encoding="utf-8-sig"))
+    cfg["model"].update(f=4, n_iter=2, batch_size=8, retrain_interval=7, retrain_iter=1)
+    cfg["replay"].update(retrain=False, strict_contracts=False)
+
+    # 4 users, 30 tracks across days 130..184 so every day 162..177 has >= 20 candidates
+    rows: list[tuple[int, int, int]] = []
+    for u in range(4):
+        for i in range(12):
+            track = (u * 5 + i) % 30
+            rows.append((u, track, 130 + (i % 10)))
+            if i < 6:
+                rows.append((u, track, 145 + (i % 10)))
+        for day in range(162, 185):
+            track = (u * 3 + day) % 30
+            rows.append((u, track, day))
+
+    ev = pd.DataFrame(rows, columns=["user_idx", "track_idx", "day_index"])
+    ev["ts"] = ev["day_index"] * 86400 + np.arange(len(ev))
+    ev["session_id"] = np.arange(len(ev))
+    return cfg, ev
+
+
+def test_replay_backend_resolves_real_rerank() -> None:
+    from src.pipeline.replay import function_info, get_backend
+
+    api = get_backend(strict=True)
+    qualified, fallback = function_info(api.rerank)
+    assert fallback is None
+    assert qualified == "src.rec.rerank.rerank"
+
+
+@pytest.mark.parametrize("rho", [0.3, 0.5, 0.7])
+def test_replay_16_days_fixed_rhos(rho: float) -> None:
+    from src.pipeline.replay import get_backend, run_replay
+
+    cfg, ev = _make_replay_fixture()
+    cfg["rerank"] = {"mode": "fixed", "rho": rho}
+    api = get_backend(local_only=True)
+    result = run_replay(ev, "als", cfg, [0, 1, 2, 3], T_start=162, T_end=177, api=api)
+
+    assert set(result.metrics["T"]) == set(range(162, 178))
+    for day in range(162, 178):
+        for u in range(4):
+            items = result.demo[day][u]["fam"] + result.demo[day][u]["new"]
+            ids = [x["track_idx"] for x in items]
+            assert len(ids) == 20
+            assert len(set(ids)) == 20
+
+
+def test_replay_16_days_personalized_rho_and_no_leakage() -> None:
+    from src.pipeline.replay import get_backend, run_replay
+
+    cfg, ev = _make_replay_fixture()
+    cfg["rerank"] = {"mode": "personalized", "rho": 0.5, "a": 100.0}
+    api = get_backend(strict=True)
+    result = run_replay(ev, "als", cfg, [0, 1, 2, 3], T_start=162, T_end=177, api=api)
+
+    assert set(result.metrics["T"]) == set(range(162, 178))
+    for day in range(162, 178):
+        for u in range(4):
+            items = result.demo[day][u]["fam"] + result.demo[day][u]["new"]
+            ids = [x["track_idx"] for x in items]
+            assert len(ids) == 20
+            assert len(set(ids)) == 20
+
+    # Inject future plays after T=162 and confirm day 162 recommendations are identical
+    future = pd.DataFrame(
+        {
+            "user_idx": [0, 0, 1, 1, 2, 2],
+            "track_idx": [0, 0, 1, 1, 2, 2],
+            "day_index": [163, 164, 163, 164, 163, 164],
+            "ts": [163 * 86400 + 9999 + i for i in range(6)],
+            "session_id": [9990 + i for i in range(6)],
+        }
+    )
+    ev_with_future = pd.concat([ev, future], ignore_index=True)
+    result_future = run_replay(
+        ev_with_future, "als", cfg, [0, 1, 2, 3], T_start=162, T_end=162, api=api
+    )
+    assert result_future.demo[162] == result.demo[162]
+
+
+def test_replay_invalid_rerank_config() -> None:
+    from src.pipeline.replay import get_backend, run_replay
+
+    cfg, ev = _make_replay_fixture()
+    api = get_backend(local_only=True)
+
+    cfg["rerank"] = {"mode": "unknown", "rho": 0.5}
+    with pytest.raises(ValueError, match="rerank.mode"):
+        run_replay(ev, "als", cfg, [0], T_start=162, T_end=162, api=api)
+
+    cfg["rerank"] = {"mode": "personalized", "rho": 0.5}
+    with pytest.raises(ValueError, match="rerank.a"):
+        run_replay(ev, "als", cfg, [0], T_start=162, T_end=162, api=api)
+
+    cfg["rerank"] = {"mode": "personalized", "rho": 0.5, "a": -5.0}
+    with pytest.raises(ValueError, match="rerank.a"):
+        run_replay(ev, "als", cfg, [0], T_start=162, T_end=162, api=api)
