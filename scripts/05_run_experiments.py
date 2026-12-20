@@ -67,17 +67,19 @@ from src.eval.experiments import (
     select_simplest_near_best,
     train_and_recommend,
 )
-from src.eval.metrics import evaluate
+from src.eval.metrics import evaluate, paired_bootstrap_ci
 from src.eval.targets import build_targets, get_eval_cohorts
+from src.rec.rerank import compute_user_rhos, rerank_users
 from src.models.baselines import (
     popularity_scores,
+    recommend_item_knn,
     recommend_popularity,
     recommend_random,
     recommend_repeat,
 )
 
 LOG = logging.getLogger("run_experiments")
-SUITES = ("baselines", "prelim", "ablation", "sensitivity", "seeds", "curves", "compare")
+SUITES = ("baselines", "prelim", "ablation", "sensitivity", "seeds", "curves", "rerank", "knn", "compare")
 
 
 @dataclass
@@ -364,8 +366,79 @@ def _same_users_per_group(res: pd.DataFrame) -> dict[str, int]:
     return {g: int(r["min"]) for g, r in counts.iterrows()}
 
 
+# Thứ tự "đơn giản hơn" của Item-kNN: binary < freq < recency; recency với tau lớn gần freq hơn.
+def knn_variants(grid: dict[str, Any]) -> list[tuple[str, str, float]]:
+    """(config_id, weighting, tau) cho mỗi cấu hình Item-kNN, xếp từ đơn giản tới phức tạp."""
+    out = [(f"knn_{w}", w, 14.0) for w in ("binary", "freq") if w in grid.get("weighting", [])]
+    taus = sorted((float(t) for t in grid.get("recency_tau", [])), reverse=True)
+    out += [(f"knn_recency_tau{t:g}", "recency", t) for t in taus]
+    return out
+
+
+def run_knn(ctx: Context, grid: dict[str, Any], embeddings_path: Path) -> None:
+    """Item-kNN (nhóm bài mới) trên validation cho mọi cấu hình của lưới."""
+    variants = [v for v in knn_variants(grid) if not _is_done(ctx, "item_knn", v[0], ctx.seed)]
+    if not variants:
+        LOG.info("Item-kNN: mọi cấu hình đã có")
+        return
+    emb = np.load(embeddings_path)
+    if emb.shape[0] != ctx.n_items:
+        raise SystemExit(f"embeddings có {emb.shape[0]} hàng, khác n_items = {ctx.n_items}")
+    for config_id, weighting, tau in variants:
+        t0 = time.perf_counter()
+        recs = recommend_item_knn(ctx.events, ctx.T, ctx.cohorts["new"], emb, tau=tau, topn=ctx.N,
+                                  valid_items=ctx.catalog, weighting=weighting)
+        # Người chưa có lịch sử không có hồ sơ: dùng Phổ biến như ALS.
+        recs = {u: (r if r else list(ctx.popular)) for u, r in recs.items()}
+        record(ctx, "item_knn", config_id, ctx.seed, {"new": recs})
+        LOG.info("  %s xong sau %.0fs", config_id, time.perf_counter() - t0)
+
+
+def run_rerank(ctx: Context, final: ALSConfig, grid: dict[str, Any]) -> None:
+    """ALS cộng rerank trên validation: ghép bài mới (ALS) và bài quen (Nghe lặp) theo tỷ lệ rho.
+
+    Một danh sách N bài cho mỗi người, chấm trên đáp án gộp (nhóm ``all``) và riêng từng nhóm
+    ``new``, ``fam``. rho = 0 là chỉ ALS bài mới, rho = 1 là chỉ Nghe lặp.
+    """
+    rhos = [float(r) for r in grid.get("rhos", [0.0, 0.3, 0.5, 0.7, 1.0])]
+    shrink = [float(a) for a in grid.get("shrink_a", [])]
+    # rho cố định cho mọi người, hoặc rho_u riêng từng người co về tỷ lệ nghe lặp chung (độ co a).
+    variants = [(f"rho{r:g}", "fixed", r) for r in rhos] + [(f"rhou_a{a:g}", "user", a) for a in shrink]
+    todo = [(tag, kind, v) for tag, kind, v in variants
+            if not _is_done(ctx, "als_rerank", f"{final.config_id}__{tag}", ctx.seed)]
+    if not todo:
+        LOG.info("Rerank: mọi biến thể đã có")
+        return
+    users = ctx.cohorts["all"]
+    LOG.info("Rerank: huấn luyện %s cho %d người", final.config_id, len(users))
+    recs, _ = train_and_recommend(ctx.events, ctx.T, final, ctx.seed, ctx.n_users, ctx.n_items,
+                                  users, [], ctx.catalog, ctx.popular, ctx.N, n_workers=ctx.n_workers)
+    new_lists = recs["new"]
+    fam_lists = recommend_repeat(ctx.events, ctx.T, users, tau=ctx.tau_repeat, n_users=ctx.n_users,
+                                 n_items=ctx.n_items, topn=ctx.N)
+    targets_all = {u: ctx.targets_new.get(u, set()) | ctx.targets_fam.get(u, set()) for u in users}
+    for tag, kind, v in todo:
+        config_id = f"{final.config_id}__{tag}"
+        rho = v if kind == "fixed" else compute_user_rhos(ctx.events, ctx.T, a=v, users=users)
+        lists = rerank_users(new_lists, fam_lists, rho, N=ctx.N)
+        kw = dict(model="als_rerank", config_id=config_id, seed=ctx.seed, split=ctx.split, T=ctx.T,
+                  n_items=ctx.n_items, item_pop=ctx.item_pop, n_boot=ctx.n_boot, boot_seed=ctx.seed)
+        groups, tables = evaluate_recommendations({"new": lists, "fam": lists}, ctx.targets_new,
+                                                  ctx.targets_fam, ctx.K_list, **kw)
+        union, union_tables = evaluate_recommendations({"new": lists}, targets_all, {}, ctx.K_list, **kw)
+        union["group"] = "all"
+        tables.update({("all", k): t for (_, k), t in union_tables.items()})
+        if ("als_rerank", config_id, ctx.seed) not in ctx.done or ctx.force:
+            append_results_csv(pd.concat([groups, union], ignore_index=True), ctx.results_path)
+            ctx.done.add(("als_rerank", config_id, ctx.seed))
+        save_per_user(per_user_long(tables),
+                      per_user_path(ctx.per_user_root, ctx.split, ctx.T, "als_rerank", config_id, ctx.seed))
+        head = union[union["metric"] == f"NDCG@{max(ctx.K_list)}"]["value"]
+        LOG.info("Rerank %s | NDCG@%d gộp: %.4f", tag, max(ctx.K_list), float(head.iloc[0]))
+
+
 def run_compare(ctx: Context, ablation_cfgs: list[ALSConfig], prelim_cfgs: list[ALSConfig],
-                base: ALSConfig, seeds: list[int]) -> None:
+                base: ALSConfig, seeds: list[int], knn_grid: dict[str, Any] | None = None) -> None:
     """Config selection, ablation table, paired comparisons, and multi-seed summary."""
     if not ctx.results_path.is_file():
         LOG.warning("Chưa có results.csv, bỏ qua compare")
@@ -418,6 +491,33 @@ def run_compare(ctx: Context, ablation_cfgs: list[ALSConfig], prelim_cfgs: list[
                                        index=False, encoding="utf-8")
     LOG.info("Cấu hình chọn mỗi chế độ (%s, nhóm new): %s", main_metric, best_ids)
 
+    knn_ids = [cid for cid, _, _ in knn_variants(knn_grid or {})]
+    knn_scores = res[(res["model"] == "item_knn") & (res["metric"] == main_metric) & (res["group"] == "new")
+                     & res["config_id"].isin(knn_ids)].set_index("config_id")["value"].to_dict()
+    knn_best = None
+    if knn_scores:
+        best = max(knn_scores, key=knn_scores.get)
+        pu = lambda cid: load_per_user(per_user_path(ctx.per_user_root, ctx.split, ctx.T, "item_knn", cid,
+                                                     ctx.seed))
+        ref = pu(best)
+        ref = ref[(ref["group"] == "new") & (ref["K"] == K)].set_index("user_idx")["NDCG"]
+        tied = [best]
+        for cid in knn_scores:
+            if cid == best:
+                continue
+            other = pu(cid)
+            other = other[(other["group"] == "new") & (other["K"] == K)].set_index("user_idx")["NDCG"]
+            r = paired_bootstrap_ci(ref, other, n_boot=ctx.n_boot, seed=ctx.seed)
+            if r["ci_low"] <= 0 <= r["ci_high"]:
+                tied.append(cid)
+        knn_best = min(tied, key=knn_ids.index)  # cấu hình đơn giản nhất trong nhóm hòa
+        for cid, v in knn_scores.items():
+            decisions.append({"stage": "item_knn", "config_id": cid, main_metric: v, "best": cid == best,
+                              "tied_with_best": cid in tied, "chosen": cid == knn_best})
+        LOG.info("item_knn: chọn %s (tốt nhất %s, hòa: %d)", knn_best, best, len(tied))
+        pd.DataFrame(decisions).to_csv(ctx.results_dir / f"selection_{ctx.split}_T{ctx.T}.csv",
+                                       index=False, encoding="utf-8")
+
     baseline_keys = {
         "random": RunKey("random", f"random_seed{ctx.seed}", ctx.seed),
         "recent_popularity": RunKey("recent_popularity", f"pop_{ctx.pop_days}d", ctx.seed),
@@ -425,6 +525,8 @@ def run_compare(ctx: Context, ablation_cfgs: list[ALSConfig], prelim_cfgs: list[
     }
     keys = {f"als_{m}": RunKey("als", cid, ctx.seed) for m, cid in best_ids.items()}
     keys.update(baseline_keys)
+    if knn_best is not None:
+        keys["item_knn"] = RunKey("item_knn", knn_best, ctx.seed)
 
     table = res[
         res.apply(lambda r: (r["model"], r["config_id"], r["seed"]) in
@@ -450,6 +552,7 @@ def run_compare(ctx: Context, ablation_cfgs: list[ALSConfig], prelim_cfgs: list[
     pairs += [(m, b) for m in ("als_freq_recency", "als_freq", "als_binary")
               for b in ("recent_popularity", "pure_repeat", "random")]
     pairs += [("recent_popularity", "random"), ("pure_repeat", "random")]  # baseline hơn ngẫu nhiên?
+    pairs += [("als_freq_recency", "item_knn"), ("item_knn", "recent_popularity"), ("item_knn", "random")]
     frames = []
     for a, b in pairs:
         if a not in keys or b not in keys:
@@ -516,7 +619,10 @@ def main(argv: list[str] | None = None) -> int:
     seeds = [int(s) for s in grid.get("seeds", [cfg["seed"]])]
     prelim_cfgs = expand_prelim(base, grid.get("preliminary") or grid.get("prelim") or {})
     ablation_cfgs = expand_ablation(base, grid.get("ablation") or {})
-    sensitivity_cfgs = expand_sensitivity(base, grid.get("sensitivity") or {})
+    # Cấu hình ứng viên cuối (mục final): tâm của độ nhạy, nhiều seed và đường học.
+    # Không có mục final thì dùng base như trước.
+    final = ALSConfig.from_mapping({**base.to_dict(), **(grid.get("final") or {})})
+    sensitivity_cfgs = expand_sensitivity(final, grid.get("sensitivity") or {})
 
     ctx = build_context(args, cfg)
     if "baselines" in args.suite:
@@ -528,11 +634,16 @@ def main(argv: list[str] | None = None) -> int:
     if "sensitivity" in args.suite:
         run_als_configs(ctx, sensitivity_cfgs, [ctx.seed], args.limit)
     if "seeds" in args.suite:
-        run_als_configs(ctx, [base], seeds, args.limit)
+        run_als_configs(ctx, [final], seeds, args.limit)
     if "curves" in args.suite:
-        run_curves(ctx, base, grid.get("curves") or {})
+        run_curves(ctx, final, grid.get("curves") or {})
+    if "rerank" in args.suite:
+        run_rerank(ctx, final, grid.get("rerank") or {})
+    if "knn" in args.suite:
+        run_knn(ctx, grid.get("item_knn") or {}, Path(args.processed_dir or ROOT / cfg["paths"]["processed"])
+                / "embeddings.npy")
     if "compare" in args.suite:
-        run_compare(ctx, ablation_cfgs, prelim_cfgs, base, seeds)
+        run_compare(ctx, ablation_cfgs, prelim_cfgs, final, seeds, grid.get("item_knn") or {})
     return 0
 
 

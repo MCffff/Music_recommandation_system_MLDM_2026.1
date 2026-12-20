@@ -54,6 +54,8 @@ LABELS = {
     "als_binary": "ALS binary",
     "als_freq": "ALS freq",
     "als_freq_recency": "ALS freq+recency",
+    "item_knn": "Item-kNN",
+    "als_rerank": "ALS + rerank",
 }
 GROUPS = {"new": "Bài mới", "fam": "Bài quen"}
 METRICS = ["Recall", "NDCG", "HitRate", "Novelty", "Coverage"]
@@ -404,7 +406,8 @@ def make_assets(args: argparse.Namespace, cfg: dict) -> list[str]:
 
     # 5. Độ nhạy (cùng lưới với 05 để biết cấu hình nào thuộc tham số nào).
     grid = yaml.safe_load(args.grid.read_text(encoding="utf-8-sig")) if args.grid.is_file() else {}
-    base = ALSConfig.from_mapping({**cfg["model"], **((grid or {}).get("base") or {})})
+    base = ALSConfig.from_mapping({**cfg["model"], **((grid or {}).get("base") or {}),
+                                   **((grid or {}).get("final") or {})})
     sens = sensitivity_frame(res, base, (grid or {}).get("sensitivity") or {}, main_metric)
     if not sens.empty:
         out = sens.assign(**{"giá trị [CI]": [fmt_ci(v, lo, hi) for v, lo, hi in

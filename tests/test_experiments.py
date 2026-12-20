@@ -146,6 +146,7 @@ def test_run_experiments_end_to_end(tmp_path):
     for split, (lo, hi) in {"train": (1, 140), "val": (141, 162), "test": (163, 184)}.items():
         ev[(ev.day_index >= lo) & (ev.day_index <= hi)].to_parquet(processed / f"events_{split}.parquet")
     (processed / "id_maps.json").write_text(json.dumps({"n_users": 40, "n_items": 30}), encoding="utf-8")
+    np.save(processed / "embeddings.npy", np.random.default_rng(1).normal(size=(30, 8)).astype(np.float32))
 
     grid = {
         "base": {"f": 4, "n_iter": 3, "alpha": 5.0},
@@ -155,13 +156,16 @@ def test_run_experiments_end_to_end(tmp_path):
                      "freq_recency": {"alpha": [5.0], "tau": [7.0]}},
         "sensitivity": {"f": [2, 4]},
         "curves": {"n_iter": 3, "eval_every": 2, "configs": [{"f": 2}]},
+        "final": {"mode": "freq_recency", "alpha": 5.0, "tau": 7.0},
+        "rerank": {"rhos": [0.0, 0.5, 1.0], "shrink_a": [10.0]},
+        "item_knn": {"weighting": ["binary"], "recency_tau": [7.0, 14.0]},
     }
     grid_path = tmp_path / "grid.yaml"
     grid_path.write_text(yaml.safe_dump(grid), encoding="utf-8")
     results = tmp_path / "results"
     args = ["--processed-dir", str(processed), "--results-dir", str(results),
             "--per-user-dir", str(tmp_path / "per_user"), "--grid", str(grid_path), "--n-boot", "20",
-            "--suite", "baselines", "prelim", "ablation", "sensitivity", "seeds", "curves", "compare"]
+            "--suite", "baselines", "prelim", "ablation", "sensitivity", "seeds", "curves", "rerank", "knn", "compare"]
     mod = _load_script()
     assert mod.main(args) == 0
 
@@ -174,11 +178,24 @@ def test_run_experiments_end_to_end(tmp_path):
     ranking = res[res.metric.str.match(r"^(Recall|NDCG|HitRate)@")]
     assert (ranking["value"] <= 1).all()
 
+    rr = res[res.model == "als_rerank"]
+    assert rr.config_id.nunique() == 4 and set(rr.group) == {"new", "fam", "all"}
+    all_users = json.loads((results / "cohort_val_T140.json").read_text(encoding="utf-8"))["n_all"]
+    assert set(rr.loc[rr.group == "all", "n_users"]) == {all_users}
+    rho1 = rr[(rr.config_id.str.endswith("__rho1")) & (rr.group == "fam") & (rr.metric == "NDCG@20")]["value"]
+    rep = res[(res.model == "pure_repeat") & (res.group == "fam") & (res.metric == "NDCG@20")]["value"]
+    assert np.isclose(rho1.iloc[0], rep.iloc[0])  # rho = 1 chỉ còn bài quen: trùng Nghe lặp
+
+    knn = res[res.model == "item_knn"]
+    assert set(knn.config_id) == {"knn_binary", "knn_recency_tau14", "knn_recency_tau7"}
+    assert set(knn.group) == {"new"}
+
     paired = pd.read_csv(results / "paired_val_T140.csv")
     assert {("als", "recent_popularity"), ("als", "pure_repeat"), ("als", "als")} <= set(
         zip(paired.model_a, paired.model_b))
     assert (paired.n_users > 0).all()
     assert len(pd.read_csv(results / "ablation_val_T140.csv")) > 0
+    assert {("item_knn", "recent_popularity"), ("als", "item_knn")} <= set(zip(paired.model_a, paired.model_b))
     assert {("recent_popularity", "random"), ("pure_repeat", "random")} <= set(
         zip(paired.model_a, paired.model_b))
 
@@ -186,7 +203,7 @@ def test_run_experiments_end_to_end(tmp_path):
     for g in ("new", "fam"):  # mọi dòng cùng nhóm có đúng số người đã khóa
         assert set(res.loc[res.group == g, "n_users"].unique()) == {cohort[f"n_{g}"]}
     selection = pd.read_csv(results / "selection_val_T140.csv")
-    assert set(selection.stage) == {"prelim", "ablation_binary", "ablation_freq", "ablation_freq_recency"}
+    assert set(selection.stage) == {"prelim", "ablation_binary", "ablation_freq", "ablation_freq_recency", "item_knn"}
     assert (selection[selection.stage == "prelim"].shape[0]) == 4
     assert selection.groupby("stage")["chosen"].sum().eq(1).all()
     assert selection.loc[selection.chosen, "tied_with_best"].all()
@@ -201,7 +218,7 @@ def test_run_experiments_end_to_end(tmp_path):
     saved = cohort_path.read_text(encoding="utf-8")
     cohort_path.write_text(saved.replace(str(cohort["n_new"]), str(cohort["n_new"] + 1), 1), encoding="utf-8")
     try:
-        mod.main(args[:-7] + ["compare"])
+        mod.main(args[:-9] + ["compare"])
         raise AssertionError("phải dừng khi tập đánh giá đã đổi")
     except SystemExit as exc:
         assert "Tập người dùng đánh giá khác" in str(exc)
@@ -209,7 +226,7 @@ def test_run_experiments_end_to_end(tmp_path):
 
     # Second run resumes: nothing new is appended.
     n_rows = len(res)
-    assert mod.main(args[:-7] + ["ablation", "compare"]) == 0
+    assert mod.main(args[:-9] + ["ablation", "compare"]) == 0
     assert len(pd.read_csv(results / "results.csv")) == n_rows
 
 

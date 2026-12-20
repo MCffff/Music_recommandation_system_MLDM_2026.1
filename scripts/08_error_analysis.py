@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -121,7 +122,8 @@ def make_recs(args, cfg, events, n_users, n_items, cohorts, catalog, popular, se
         als_cfg = als_config(args, cfg)
         LOG.info("Huấn luyện ALS %s", als_cfg.config_id)
         recs, _ = train_and_recommend(events, T, als_cfg, seed, n_users, n_items,
-                                      cohorts["new"], cohorts["fam"], catalog, popular, N)
+                                      cohorts["new"], cohorts["fam"], catalog, popular, N,
+                                      n_workers=args.workers)
         models["als"] = recs
     return models
 
@@ -230,6 +232,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--alpha", type=float, default=None)
     p.add_argument("--tau", type=float, default=None)
     p.add_argument("--n-iter", type=int, default=None)
+    p.add_argument("--workers", type=int, default=1, help="Số tiến trình song song khi huấn luyện ALS")
     return p.parse_args(argv)
 
 
@@ -239,6 +242,9 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = parse_args(argv)
+    if args.workers > 1:  # mỗi tiến trình một luồng BLAS, tránh hết bộ nhớ ảo trên Windows
+        for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ.setdefault(var, "1")
     cfg = load_config(args.config)
     if args.T is None:
         args.T = int(cfg["time"]["train_end"])

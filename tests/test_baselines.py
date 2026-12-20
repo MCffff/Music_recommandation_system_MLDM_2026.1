@@ -156,3 +156,20 @@ def test_replay_resolves_role_c_contracts():
     res = run_replay(ev, "popularity", cfg, eval_users=range(4), T_start=162, T_end=165, api=api)
     assert not res.metrics.empty
     assert set(res.metrics["T"]) == {162, 163, 164, 165}
+
+
+def test_recommend_item_knn_weighting_modes():
+    # u0 nghe bài 0 ba lần ở ngày 1 và bài 1 một lần ở ngày 10; bài 2 giống bài 0, bài 3 giống bài 1.
+    ev = pd.DataFrame({"user_idx": [0, 0, 0, 0], "track_idx": [0, 0, 0, 1], "day_index": [1, 1, 1, 10]})
+    emb = np.array([[1.0, 0.0], [0.0, 1.0], [0.9, 0.1], [0.1, 0.9]])
+    top = lambda w, tau=14.0: recommend_item_knn(ev, T=10, users=[0], embeddings=emb, tau=tau,
+                                                 topn=1, weighting=w)[0]
+    assert top("freq") == [2]            # 3 lượt nghe bài 0 lấn 1 lượt bài 1
+    assert top("recency", tau=1.0) == [3]  # bài 1 nghe gần T hơn nhiều
+    assert top("binary") in ([2], [3])   # mỗi bài nặng như nhau
+    try:
+        top("nope")
+        raise AssertionError("phải báo lỗi chế độ không hợp lệ")
+    except ValueError:
+        pass
+
