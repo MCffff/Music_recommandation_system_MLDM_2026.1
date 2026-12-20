@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
+from hashlib import sha256
 from importlib import import_module
 from inspect import unwrap
 from pathlib import Path
@@ -22,6 +23,8 @@ import pandas as pd
 from scipy import sparse
 from scipy.linalg import solve
 from threadpoolctl import threadpool_limits
+
+from src.pipeline.checkpoint import check_history_coverage, validate_checkpoint
 
 LOG = logging.getLogger(__name__)
 METRIC_COLUMNS = [
@@ -216,6 +219,8 @@ def _check_backend(api, *, strict, log_steps):
         if fallback:
             missing.append(f"{CONTRACTS[name][0]}.{name}" if name in CONTRACTS else name)
 
+    if log_steps:
+        LOG.info("Backend: %d/%d REAL", len(steps) - len(missing), len(steps))
     if strict and missing:
         message = "Replay chính thức thiếu hàm thật: " + ", ".join(missing)
         LOG.error(message)
@@ -267,7 +272,7 @@ def _metric_values(result, k):
     return values
 
 
-def _evaluate_days(ev, days, users, folder, model, cfg, stats, api):
+def _evaluate_days(ev, days, users, folder, model, cfg, stats, api, timings=None):
     """Đánh giá top-K của danh sách cuối cùng, giữ thứ hạng sau rerank."""
     rows = []
     W = cfg["eval"]["W"]
@@ -287,7 +292,10 @@ def _evaluate_days(ev, days, users, folder, model, cfg, stats, api):
                     values = {f"Recall@{k}": np.nan, f"NDCG@{k}": np.nan}
                 for metric, value in values.items():
                     rows.append((T, model, group, metric, value, len(valid), *stats[T]))
-        LOG.info("Chấm %s T=%d %.3fs", model, T, perf_counter() - started)
+        elapsed = perf_counter() - started
+        if timings is not None:
+            timings[T]["evaluate_s"] = elapsed
+        LOG.info("Chấm %s T=%d %.3fs", model, T, elapsed)
     return pd.DataFrame(rows, columns=METRIC_COLUMNS)
 
 
@@ -296,6 +304,9 @@ class ReplayResult:
     metrics: pd.DataFrame
     # Chỉ giữ điểm chi tiết của người dùng demo trong RAM.
     demo: dict
+    timings: dict = field(default_factory=dict)
+    rank_digests: dict = field(default_factory=dict)
+    elapsed_s: float = 0.0
 
 
 def _pad(matrix, rows):
@@ -304,7 +315,21 @@ def _pad(matrix, rows):
     return np.pad(matrix, ((0, rows - len(matrix)), (0, 0)))
 
 
-def _recommend(users, demo_users, history, T, n_users, n_items, cfg, api, X=None, Y=None, C=None):
+def _recommend(
+    users,
+    demo_users,
+    history,
+    T,
+    n_users,
+    n_items,
+    cfg,
+    api,
+    X=None,
+    Y=None,
+    C=None,
+    *,
+    focus_user=None,
+):
     """Trả thứ hạng top-N và hai cột có điểm cho giao diện."""
     N = cfg["eval"]["N"]
     opts = cfg["model"]
@@ -334,6 +359,9 @@ def _recommend(users, demo_users, history, T, n_users, n_items, cfg, api, X=None
         raise ValueError("repeat_scores và compute_confidence khác kích thước")
     compact = len(catalog) < n_items
     factors = Y[catalog] if compact else Y
+    # B dùng float32. Tránh ép lại toàn bộ Y cho từng lô người dùng.
+    if function_info(api.score_users)[0] == "src.models.als.score_users":
+        factors = np.ascontiguousarray(factors, dtype=np.float32)
     seen = C[:, catalog].tocsr() if compact else C
     warm = np.flatnonzero(np.diff(C.indptr)[users] > 0)
     cold = np.flatnonzero(np.diff(C.indptr)[users] == 0)
@@ -348,11 +376,17 @@ def _recommend(users, demo_users, history, T, n_users, n_items, cfg, api, X=None
     for i in range(0, len(warm), batch_size):
         positions = warm[i : i + batch_size]
         batch = users[positions]
+        # Tính trực tiếp giữ đúng kích thước lô và vị trí của người đang xem.
+        # Phép nhân float32 một hàng có thể làm đổi thứ tự các bài gần bằng điểm.
+        if focus_user is not None and focus_user not in batch:
+            continue
         top, values = api.score_users(
             X[batch], factors, seen=seen[batch], topn=min(N, len(catalog))
         )
         for pos, ids, scores in zip(positions, top, values):
             u = int(users[pos])
+            if focus_user is not None and u != focus_user:
+                continue
             a, b = C.indptr[u : u + 2]
             heard = set(C.indices[a:b].tolist())
             new = {}
@@ -404,13 +438,16 @@ def run_replay(
     mode=None,
     checkpoint=None,
     api=None,
+    on_fit=None,
 ):
     """Chạy 'popularity' hoặc 'als'. Trả ReplayResult(metrics, demo).
 
     model cũng có thể là dict X, Y của B đã xác nhận huấn luyện đến T_start.
-    Nếu truyền checkpoint trực tiếp, bên gọi phải kiểm tra mốc huấn luyện.
+    Với dict X,Y cũ không có metadata, bên gọi xác nhận mốc huấn luyện.
+    Replay chính thức luôn yêu cầu đầy đủ thông tin từ script 04.
     Không dùng nhóm demo để lọc tập người được tính metric.
     """
+    replay_started = perf_counter()
     if isinstance(model, Mapping):
         checkpoint, model = model, "als"
     if model not in ("popularity", "als"):
@@ -444,20 +481,24 @@ def run_replay(
     days = range(start, end + 1)
     X = Y = YtY = None
     if model == "als" and checkpoint is not None:
-        if any(
-            int(checkpoint[k]) != start
-            for k in ("T", "trained_until", "cutoff_day")
-            if k in checkpoint
-        ):
-            raise ValueError("Mốc checkpoint khác ngày bắt đầu replay")
-        X, Y = (np.array(checkpoint[key], dtype=float, copy=True) for key in ("X", "Y"))
-        if X.ndim != 2 or Y.ndim != 2 or X.shape[1] != Y.shape[1]:
-            raise ValueError("Hai ma trận X và Y phải cùng số chiều ẩn")
-        if not np.isfinite(X).all() or not np.isfinite(Y).all():
-            raise ValueError("Checkpoint có NaN hoặc Inf")
+        # Chỉ dict X,Y thuần của API cũ được xem là đã xác nhận bởi người gọi.
+        # Một tệp qua io.load_model có metadata riêng phải qua đủ các kiểm tra.
+        legacy = not replay["strict_contracts"] and set(checkpoint) == {"X", "Y"}
+        checked = validate_checkpoint(
+            checkpoint,
+            cfg,
+            start,
+            mode,
+            declared_day=start if legacy else None,
+            require_full=not legacy,
+        )
+        check_history_coverage(checked, ev, start)
+        X, Y = (np.array(checked[key], dtype=float, copy=True) for key in ("X", "Y"))
         YtY = Y.T @ Y
 
-    stats, demo = {}, {}
+    stats, demo, timings, digests = {}, {}, {}, {}
+
+    user_digest = sha256(users.tobytes())
     # Mỗi ngày lưu một mảng số nguyên, xóa tự động sau khi chấm xong.
     with TemporaryDirectory(prefix="mldm-replay-") as tmp:
         folder = Path(tmp)
@@ -471,6 +512,8 @@ def run_replay(
                 n_users = max(n_users, int(history.user_idx.max()) + 1)
                 n_items = max(n_items, int(history.track_idx.max()) + 1)
             folds, retrained, C = 0, False, None
+            fit_s = 0.0
+            fold_s = 0.0
             if model == "als" and n_items:
                 C = api.compute_confidence(
                     history, T, mode, opts["alpha"], opts["tau"], opts["eps"], n_users, n_items
@@ -481,21 +524,27 @@ def run_replay(
                 if C.shape != (n_users, n_items):
                     raise ValueError(f"Sai kích thước confidence tại T={T}")
                 if X is None:
+                    fit_start = perf_counter()
                     X, Y, _ = api.train_als(
                         C, opts["f"], opts["lam"], n_iter=opts["n_iter"], seed=cfg["seed"]
                     )
                     YtY = Y.T @ Y
+                    fit_s = perf_counter() - fit_start
                 else:
                     X = _pad(X, n_users)
                     # Bài vừa xuất hiện có vector 0 cho tới lần huấn luyện lại.
-                    # Nối hàng 0 không làm thay đổi Y.T @ Y.
-                    Y = _pad(Y, n_items)
+                    if len(Y) < n_items:
+                        Y = _pad(Y, n_items)
+                        YtY = Y.T @ Y
                 if T > start:
+                    fold_start = perf_counter()
                     for u in active:
                         a, b = C.indptr[u : u + 2]
                         X[u] = api.fold_in(Y, C.indices[a:b], C.data[a:b], opts["lam"], YtY=YtY)
                         folds += 1
+                    fold_s = perf_counter() - fold_start
                     if replay["retrain"] and (T - start) % opts["retrain_interval"] == 0:
+                        fit_start = perf_counter()
                         X, Y, _ = api.train_als(
                             C,
                             Y.shape[1],
@@ -506,11 +555,27 @@ def run_replay(
                         )
                         YtY = Y.T @ Y
                         retrained = True
+                        fit_s = perf_counter() - fit_start
+                if on_fit is not None and (T == start or retrained):
+                    on_fit(T, mode, X, Y)
+            rank_start = perf_counter()
             ranked, demo[T] = _recommend(
                 users, demos, history, T, n_users, n_items, cfg, api, X, Y, C
             )
+            rank_s = perf_counter() - rank_start
+            digest = user_digest.copy()
+            digest.update(ranked)
+            digests[T] = digest.hexdigest()
             np.save(folder / f"{T}.npy", ranked, allow_pickle=False)
             stats[T] = len(active), folds
+            timings[T] = {
+                "predict_s": perf_counter() - started,
+                "fit_s": fit_s,
+                "fold_s": fold_s,
+                "rank_s": rank_s,
+                "retrained": retrained,
+                "fold_in": folds,
+            }
             LOG.info(
                 "%s/%s T=%d active=%d fold_in=%d retrain=%s %.3fs",
                 model,
@@ -523,5 +588,6 @@ def run_replay(
             )
             del history, C, ranked
 
-        metrics = _evaluate_days(ev, days, users, folder, model, cfg, stats, api)
-    return ReplayResult(metrics, demo)
+        del X, Y, YtY
+        metrics = _evaluate_days(ev, days, users, folder, model, cfg, stats, api, timings)
+    return ReplayResult(metrics, demo, timings, digests, perf_counter() - replay_started)
