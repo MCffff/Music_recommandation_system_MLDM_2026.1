@@ -57,7 +57,7 @@ LABELS = {
     "item_knn": "Item-kNN",
     "als_rerank": "ALS + rerank",
 }
-GROUPS = {"new": "Bài mới", "fam": "Bài quen"}
+GROUPS = {"new": "Bài mới", "fam": "Bài quen", "all": "Tất cả (gộp)"}
 METRICS = ["Recall", "NDCG", "HitRate", "Novelty", "Coverage"]
 PARAM_NAMES = {"f": "f (số chiều)", "lam": "λ", "alpha": "α", "tau": "τ (ngày)"}
 
@@ -130,7 +130,7 @@ def wide_metric_table(res: pd.DataFrame, K: int, label_col: str = "label") -> pd
 
 def _order(df: pd.DataFrame, label_col: str = "label") -> pd.DataFrame:
     order = {name: i for i, name in enumerate(LABELS.values())}
-    g = {"new": 0, "fam": 1}
+    g = {"new": 0, "fam": 1, "all": 2}
     return df.sort_values(by=["group", label_col],
                           key=lambda s: s.map(g if s.name == "group" else order).fillna(99))
 
@@ -327,6 +327,48 @@ def replay_figure(by_day: pd.DataFrame, metric: str, title: str) -> plt.Figure:
     return fig
 
 
+# Màu theo mô hình, giữ nguyên giữa các khung; baseline màu xám, phân biệt bằng nét và nhãn cuối đường.
+TEST_STYLE = {
+    "als": (SERIES[0], "-"), "als_rerank": (SERIES[1], "-"), "item_knn": (SERIES[2], "-"),
+    "recent_popularity": (NEUTRAL, "--"), "pure_repeat": (NEUTRAL, "--"), "random": (NEUTRAL, ":"),
+}
+
+
+def test_by_day_figure(by_day: pd.DataFrame, metric: str, title: str) -> plt.Figure:
+    """Chỉ số theo ngày replay test (trung bình các seed), mỗi nhóm một khung, nhãn ở cuối đường."""
+    groups = [g for g in ("new", "fam") if g in set(by_day["group"])]
+    fig, axes = plt.subplots(1, len(groups), figsize=(5.6 * len(groups), 3.6), squeeze=False)
+    for ax, group in zip(axes[0], groups):
+        part = by_day[(by_day["group"] == group) & (by_day["metric"] == metric)]
+        for model, (color, ls) in TEST_STYLE.items():
+            line = part[part["model"] == model].groupby("T")["value"].mean()
+            if line.empty or (group == "new" and model == "random"):
+                continue
+            ax.plot(line.index, line.values, color=color, linestyle=ls, linewidth=2,
+                    marker="o" if ls == "-" else None, markersize=3.5)
+            ax.annotate(LABELS.get(model, model), (line.index[-1], line.values[-1]),
+                        xytext=(6, 0), textcoords="offset points", va="center", fontsize=8, color=TEXT)
+        ax.set_xlabel("Ngày T", fontsize=9, color=TEXT_2)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.set_ylabel(metric, fontsize=9, color=TEXT_2)
+        ax.set_title(GROUPS[group], fontsize=10, color=TEXT)
+        ax.margins(x=0.22)
+        _style(ax)
+    fig.suptitle(title, fontsize=11, color=TEXT)
+    fig.tight_layout()
+    return fig
+
+
+def test_seed_table(res: pd.DataFrame, K: int) -> pd.DataFrame:
+    """Recall, NDCG @K: giá trị [CI] và ± độ lệch giữa seed (chỉ mô hình có seed)."""
+    rows = []
+    for r in _order(res[res["metric"].isin([f"Recall@{K}", f"NDCG@{K}"])]).itertuples(index=False):
+        rows.append({"Nhóm": GROUPS.get(r.group, r.group), "Mô hình": r.label, "Chỉ số": r.metric,
+                     "Giá trị [CI 95%]": fmt_ci(r.value, r.ci_low, r.ci_high),
+                     "± độ lệch 3 seed": f"{r.seed_std:.4f}", "Số người": int(r.n_users)})
+    return pd.DataFrame(rows)
+
+
 # --------------------------------------------------------------------------- đọc đầu vào
 
 
@@ -428,12 +470,47 @@ def make_assets(args: argparse.Namespace, cfg: dict) -> list[str]:
               figures, f"learning_curves_{tag}")
         made += [f"learning_curves_{tag}"]
 
+    # 8. Test cuối (10_score_test.py), không phụ thuộc split/T đang vẽ.
+    made += make_test_assets(res_dir, args.outputs, tables, figures, K)
+
     # 7. Replay theo ngày (06).
     by_day = load_replay_metrics(args.outputs, cfg["model"]["mode"])
     if by_day is not None and not by_day.empty:
         _save(replay_figure(by_day, main_metric, f"Replay theo ngày, {main_metric}"),
               figures, "replay_by_day")
         made += ["replay_by_day"]
+    return made
+
+
+def make_test_assets(res_dir: Path, outputs: Path, tables: Path, figures: Path, K: int) -> list[str]:
+    test = _read_csv(res_dir / "test_results.csv")
+    if test is None or test.empty:
+        return []
+    test = test.copy()
+    test["label"] = [LABELS.get(m, m) for m in test["model"]]
+    test["config_id"] = test["model"]
+    made = []
+    for k in sorted(set(test["K"])):
+        sub = test[test["K"] == k]
+        # Novelty, Coverage không có n_users (chỉ số của cả danh sách): lấy theo dòng cùng mô hình.
+        sub = sub.assign(n_users=sub.groupby(["model", "group"])["n_users"].transform("max"))
+        save_table(wide_metric_table(_order(sub), int(k)), tables, f"test_K{k}")
+        made.append(f"test_K{k}")
+    save_table(test_seed_table(test[test["K"] == K], K), tables, "test_seeds")
+    main_metric = f"NDCG@{K}"
+    _save(bar_ci_figure(test, main_metric, f"Test cuối, {main_metric} (CI 95%, TB 3 seed)"), figures, "test")
+    made += ["test_seeds", "test"]
+    paired = _read_csv(res_dir / "test_paired.csv")
+    if paired is not None and not paired.empty:
+        paired = paired.assign(config_a=paired["model_a"], config_b=paired["model_b"])
+        save_table(paired_table(paired, [f"Recall@{K}", main_metric]), tables, "test_paired")
+        made.append("test_paired")
+    runs = sorted((outputs / "test_replay").glob("attempt_*/metrics_by_day.csv"))
+    if runs:
+        by_day = pd.read_csv(runs[-1], encoding="utf-8")
+        _save(test_by_day_figure(by_day, main_metric, f"Replay test theo ngày, {main_metric}"),
+              figures, "test_by_day")
+        made.append("test_by_day")
     return made
 
 
