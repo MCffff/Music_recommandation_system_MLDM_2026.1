@@ -32,3 +32,63 @@
 | 2026-12-20 | **[GIAI ĐOẠN 2 — KHÓA CẤU HÌNH ALS CUỐI TRƯỚC TEST]** Chọn `mode = freq_recency`, `f = 64`, `lam = 1.0`, `alpha = 40.0`, `tau = 7.0`, `eps = 1.0`, `n_iter = 15` (`als_freq_recency_f64_lam1_a40_tau7_eps1_it15`). **3 seed định trước:** `[42, 43, 44]` (báo cáo trung bình ± độ lệch chuẩn, không chọn seed tốt nhất). **Chiến lược cập nhật (4.8):** `fold_in` hằng ngày + huấn luyện lại hằng tuần với khởi tạo nóng (`retrain = true`, `retrain_interval = 7`, `retrain_iter = 5`), qua kết quả thử nghiệm validation `T = 140..155` trên 5.000 user (`NDCG@20` nhóm `new`: `fold_in_retrain = 0.03953` > `fold_in = 0.03864` > `no_update = 0.03431`). **NCF `[T]`:** đề xuất bỏ qua để ưu tiên kiểm thử và hoàn thiện báo cáo đúng hạn, ghi nhận là hướng mở rộng ở mục 7. **Mã commit khóa:** `src/models/als.py` (`2b53c8da86dc75f7c208733de97ddecb6a6f7f1a`), `src/models/confidence.py` (`3dec77ca146d6f3c10266bc2c5d3640ce33e7460`) | Ablation (`NDCG@20` `new = 0.1027`, vượt `freq = 0.0879`, `binary = 0.0878`, `recent_popularity = 0.0564`), độ nhạy (`f = 64` tối ưu trước khi `f = 128` giảm nhẹ; `alpha = 40, tau = 7` tốt nhất), đường học (J hội tụ ổn định quanh 15 vòng) và đa seed (`0.10259 ± 0.00009`) đều thống nhất trên validation | Thành viên B (B) |
 | 2026-12-20 | **[GIAI ĐOẠN 2 — XÁC NHẬN KHÓA DỮ LIỆU & EMBEDDING]** Xác nhận khóa cứng `id_maps.json` (`103,404` user, `50,000` bài), `embeddings.npy` (`(50000, 128)`, `float32`, chuẩn hóa L2, kiểm tra chéo khớp tuyệt đối `max_abs_diff = 0.0` với `track_embeddings` gốc theo thứ tự `idx_to_track_id` để C chạy Item-kNN) và toàn vẹn 3 tập chia thời gian (`events_train`/`val`/`test`, `test_split.py` đạt). Không tái tạo mẫu hay đổi `id_maps.json` trong đợt final | Đảm bảo mọi mô hình và baseline dùng chung một hệ chỉ mục và ranh giới thời gian cố định | Tuấn (A) |
 | 2026-12-20 | **[GIAI ĐOẠN 2 — KHÓA CẤU HÌNH RERANK (4.7) TRƯỚC TEST]** Dựa hoàn toàn trên kết quả validation `T = 140` với cấu hình ALS đã khóa của B (`als_freq_recency_f64_lam1_a40_tau7_eps1_it15`, `experiments/results/results.csv`, không chỉnh theo test): (1) Khóa `rho = 0.5` làm mặc định cân bằng cho replay test chính thức trong `config.yaml` (`all` `NDCG@20 = 0.2262 [0.2237, 0.2287]`, `Recall@20 = 0.1760`, cân bằng giữa `fam` `NDCG@20 = 0.3037` và `new` `Recall@20 = 0.0860`); (2) Chốt hệ số co `a = 100` cho biến thể cá nhân hóa `rho_u` (`all` `NDCG@20 = 0.2326 [0.2300, 0.2352]`, `Recall@20 = 0.1819`, vượt cả `a = 10` lẫn `rho = 0.5` cố định trên cả 3 nhóm `all`, `fam`, `new`); (3) Các biến thể rerank đưa vào đối chiếu/test: `rho cố định ∈ {0.3, 0.5, 0.7}` và `rho_u (a = 100)`, được hỗ trợ đầy đủ trong `src/pipeline/replay.py` | Ghép theo tỷ lệ không trộn hai thang điểm khác nhau (`ALS` và `s_ui`); `a = 100` đạt hiệu năng tốt hơn mà vẫn giữ khả năng khám phá bài mới | Tuấn (A) |
+
+## D · Khóa giao thức replay trước khi mở test
+
+**Nhóm đã xác nhận cấu hình bên dưới.** Chỉ chạy khi dòng khóa bên dưới đã được tạo từ commit mã nguồn sau khi gộp C và D. Commit tiếp theo chỉ ghi quyết định vào nhật ký.
+
+- Mô hình bắt buộc gồm `random`, `recent_popularity`, `pure_repeat`, `als`, `als_rerank`. Có thêm `item_knn` dùng `knn_recency_tau7`. Không dùng NCF trong lượt này.
+- ALS dùng `freq_recency`, f = 64, λ = 1, α = 40, τ = 7, ε = 1, 15 vòng, batch_size tối đa 2048. Khởi tạo riêng từ ngày 1–162 cho seed 42, 43, 44. Báo cáo trung bình và độ lệch chuẩn mẫu qua đủ ba seed.
+- `fold_in_retrain` cập nhật người hoạt động sau ngày khởi tạo. Khởi tạo nóng từ Y mỗi 7 ngày, 5 vòng tại T = 169 và 176. Tính lại YᵀY mỗi khi Y thay đổi.
+- N = 20, K = [10, 20], W = 7, T = 162..177. Popularity đếm người nghe khác nhau trong 30 ngày. repeat_tau = 14 theo baseline của C. ρ cố định = 0.5. Tham số thực thi ở dòng khóa.
+- Random và ALS chấm riêng new/fam, Popularity và Item-kNN chỉ new, Repeat chỉ fam. Rerank chấm cùng một danh sách trên hai nhóm, không bỏ các vị trí của nhóm kia. C nhận thêm danh sách gốc để chấm all nếu đã thống nhất. Không chọn lại theo test. Chỉ chạy lại khi lỗi kỹ thuật có biên bản.
+- Commit toàn repo và cấu hình đã xác nhận
+<!-- D-REPLAY-LOCK -->
+```json
+{
+  "code_commit": "19aff00b98f654c300212fe0979006dc06d1d4ca",
+  "models": [
+    "random",
+    "recent_popularity",
+    "pure_repeat",
+    "als",
+    "als_rerank",
+    "item_knn"
+  ],
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "model": {
+    "mode": "freq_recency",
+    "f": 64,
+    "lam": 1.0,
+    "alpha": 40.0,
+    "tau": 7.0,
+    "eps": 1.0,
+    "n_iter": 15,
+    "batch_size": 2048,
+    "retrain_interval": 7,
+    "retrain_iter": 5
+  },
+  "strategy": "fold_in_retrain",
+  "T": [
+    162,
+    177
+  ],
+  "W": 7,
+  "N": 20,
+  "K": [
+    10,
+    20
+  ],
+  "popularity_days": 30,
+  "repeat_tau": 14.0,
+  "rho": 0.5,
+  "a": null,
+  "knn_tau": 7.0
+}
+```
+
+> **Ghi chú tích hợp PR #21.** Khóa trên ghi lại phiên bản D trước khi gộp thay đổi của A. SHA trong khóa chỉ áp dụng cho phiên bản đó. Giữ ρ = 0,5 cho kết quả đã chấm và chỉ đối chiếu các biến thể trên validation.

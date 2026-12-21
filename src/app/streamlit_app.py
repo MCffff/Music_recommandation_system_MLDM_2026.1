@@ -69,6 +69,15 @@ def load_all(signature):
             if days != set(range(manifest["start"], manifest["end"] + 1)):
                 raise ValueError(f"{path.name} thiếu ngày hoặc sai mô hình {name}")
         tables[mode] = frame
+    if manifest["split"] == "test":
+        if not 20 <= len(samples) <= 50 or manifest["references"]:
+            raise ValueError("Số người dùng hoặc nguồn mô hình không hợp lệ")
+        required = {str(i) for i in range(manifest["start"], manifest["end"] + 1)}
+        for by_day in samples.values():
+            if set(by_day) != required or any(
+                set(x) != set(manifest["models"]) for x in by_day.values()
+            ):
+                raise ValueError("Thiếu ngày hoặc mô hình trong dữ liệu trình diễn")
     if "art_id" not in history:
         history["art_id"] = "—"
     else:
@@ -94,7 +103,10 @@ def _render_tracks(title, items, hits, artist):
         st.caption("Không có bài trong nhóm này ở ngày đã chọn.")
         return
     table = pd.DataFrame(items)
-    table.insert(1, "art_id", [artist.get(i, "—") for i in table.track_idx])
+    if "rank" in table:
+        table = table[["rank", "track_idx"]].rename(columns={"rank": "Hạng"})
+    if artist:
+        table["art_id"] = [artist.get(i, "—") for i in table.track_idx]
     table.insert(0, "Trúng", ["✓" if i in hits else "" for i in table.track_idx])
 
     def color(row):
@@ -113,7 +125,7 @@ def main():
     if missing:
         st.title("Nhịp nghe")
         st.info("Chưa có kết quả replay. Còn thiếu " + ", ".join(missing))
-        st.code("python scripts/06_run_replay.py --split dev --model popularity", language="bash")
+        st.caption("Dùng đủ bộ demo của lần replay đã khóa, gồm JSON, Parquet, CSV và manifest.")
         st.stop()
     try:
         paths = [
@@ -151,13 +163,27 @@ def main():
                 f"{u}  ·  Lặp {groups[int(u)].lower()}" if int(u) in groups else str(u)
             ),
         )
-        model = st.selectbox("Mô hình", models, index=models.index("als") if "als" in models else 0)
+        labels = {
+            "als": "ALS",
+            "als_rerank": "ALS + rerank",
+            "random": "Ngẫu nhiên",
+            "recent_popularity": "Phổ biến gần đây",
+            "pure_repeat": "Nghe lặp",
+            "item_knn": "Item-kNN",
+        }
+        default = "als_rerank" if "als_rerank" in models else "als"
+        model = st.selectbox(
+            "Mô hình",
+            models,
+            index=models.index(default) if default in models else 0,
+            format_func=lambda m: labels.get(m, m),
+        )
         mode = st.selectbox(
             "Chế độ trọng số", modes, index=modes.index(primary), disabled=len(modes) == 1
         )
-        if model == "als" and len(modes) == 1:
+        if model == "als" and len(modes) == 1 and manifest["split"] != "test":
             st.caption("Dùng --all-modes khi xuất để xem thêm các chế độ trọng số.")
-        if model == "popularity":
+        if model in ("popularity", "recent_popularity"):
             st.caption("Độ phổ biến không thay đổi theo trọng số ALS.")
         st.divider()
         st.button(
@@ -172,7 +198,11 @@ def main():
         st.caption(f"Quan sát đến hết ngày {day}. Đối chiếu ngày {day + 1}–{day + window}.")
 
     st.title("Gợi ý nhạc hằng ngày")
-    source = {"dev": "DEV · events_dev.parquet", "main": "MẪU CHÍNH · train + val + test"}
+    source = {
+        "test": "TEST · giao thức đã khóa",
+        "dev": "DEV · events_dev.parquet",
+        "main": "MẪU CHÍNH · train + val + test",
+    }
     refs = manifest["references"]
     if manifest["split"] in source:
         st.markdown(
@@ -187,15 +217,29 @@ def main():
         st.warning(
             "ALS đang dùng hàm dự phòng của D. Chưa phải kết quả chính thức. " + ", ".join(refs)
         )
-    if model == "als":
+    if manifest["split"] == "test":
+        st.caption(
+            f"Gợi ý minh họa dùng seed {manifest['seed']}. Biểu đồ lấy trung bình qua các seed {manifest['seeds']}."
+        )
+        if model == "als_rerank":
+            st.caption("Hai cột giữ hạng của một danh sách ghép. Bài quen được đặt trước bài mới.")
+        elif model in ("als", "random"):
+            st.caption("Bài quen và bài mới có hai bảng xếp hạng độc lập, mỗi nhóm tối đa 20 bài.")
+        else:
+            st.caption(
+                "Mô hình chỉ xếp hạng bài quen."
+                if model == "pure_repeat"
+                else "Mô hình chỉ xếp hạng bài mới."
+            )
+    if model in ("als", "als_rerank"):
         origin = manifest.get("als_initialization", {}).get(mode)
         if origin == "checkpoint":
             st.caption(f"ALS bắt đầu từ checkpoint đã kiểm tra tại ngày {start}.")
         elif origin == "train":
             st.caption(f"ALS được huấn luyện từ lịch sử đến hết ngày {start} trong lần replay này.")
     st.caption(
-        "Dữ liệu đã ẩn danh, không có tên bài hát. Chỉ hiển thị track_idx và art_id. "
-        "Dấu — cho biết thiếu mã nghệ sĩ. Đây là mô phỏng ngoại tuyến."
+        "Dữ liệu đã ẩn danh, không có tên bài hát. Bài hát được nhận diện bằng track_idx. "
+        "Đây là mô phỏng ngoại tuyến."
     )
     try:
         current = samples[user][str(day)][model][mode]
@@ -221,7 +265,7 @@ def main():
     known = history.loc[(history.day_index <= day) & (history.art_id != "—")]
     artist = known.drop_duplicates("track_idx").set_index("track_idx").art_id.to_dict()
 
-    if "run_id" in manifest:
+    if manifest.get("live_cache") and model in ("als", "als_rerank"):
         with st.expander("Tính trực tiếp một ngày"):
             st.caption("Tính lại cho người và ngày đang chọn. Bảng bên dưới vẫn dùng bản đã xuất.")
             if st.button("Chạy trực tiếp", key="run_live"):
@@ -250,7 +294,7 @@ def main():
 
     st.subheader("Lịch sử nghe gần đây")
     if past.empty:
-        st.info("Chưa có lịch sử. Dùng các bài phổ biến gần đây.")
+        st.info("Chưa có lịch sử ở ngày này.")
     else:
         st.caption(
             f"{len(past):,} lượt nghe · {past.track_idx.nunique():,} bài khác nhau đến hết ngày {day}."
@@ -265,7 +309,7 @@ def main():
     c.metric("Bài đoán trúng", f"{len(hits)} / {len(recommended)}")
     st.caption(
         "✓ Màu xanh đánh dấu bài người dùng đã nghe trong cửa sổ đối chiếu. "
-        "Điểm bài quen và bài mới có thể khác thang đo."
+        "Hạng được giữ nguyên như lúc chấm điểm."
     )
     left, right = st.columns(2)
     with left:

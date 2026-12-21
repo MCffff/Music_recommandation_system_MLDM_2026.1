@@ -36,6 +36,8 @@ replay:
   T_start: *start
   T_end: *end
   popularity_days: 30
+  repeat_tau: 14.0  # Baseline Repeat của C, độc lập với ALS.
+  knn_tau: 7.0     # knn_recency_tau7, chỉ khi nhóm chọn Item-kNN.
   retrain: true
   # Giới hạn bộ nhớ tạm cho điểm và chỉ số khi xếp hạng theo lô.
   score_memory_mb: 128

@@ -105,3 +105,45 @@ def test_reject_truncated_test_window(cfg):
         run_replay(
             events([(0, 0, 162)]), "als", cfg, [0], T_end=178, api=get_backend(local_only=True)
         )
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["random", "recent_popularity", "popularity", "pure_repeat", "als", "als_rerank", "item_knn"],
+)
+def test_official_future_event_changes_only_labels(cfg, model):
+    """Hai lượt chạy có nhãn khác, kiểm tra toàn bộ hạng trước/sau mốc retrain."""
+    cfg["replay"]["strict_contracts"] = True
+    api = get_backend(strict=True)
+    before = events(
+        [(j % 4, j, 140) for j in range(36)] + [(d % 4, d % 12, d) for d in range(162, 171)]
+    )
+    after = pd.concat([before, events([(0, 999, 171)])], ignore_index=True)
+    kw = {"T_end": 170, "api": api, "embeddings": np.random.default_rng(30).normal(size=(36, 8))}
+    original = run_replay(before, model, cfg, range(4), **kw)
+    altered = run_replay(after, model, cfg, range(4), **kw)
+    assert original.rank_digests == altered.rank_digests and original.demo == altered.demo
+    assert api.build_targets(before, 170, W=7) == ({}, {})
+    assert api.build_targets(after, 170, W=7) == ({0: {999}}, {})
+    for day in original.demo:
+        for groups in original.demo[day].values():
+            assert all(0 <= item["track_idx"] < 36 for values in groups.values() for item in values)
+
+
+def test_validation_window_cannot_cross_test(cfg):
+    cfg["replay"]["split"] = "val"
+    with pytest.raises(ValueError, match="val_end"):
+        run_replay(events([(0, 0, 140)]), "als", cfg, [0], T_start=140, T_end=156)
+
+
+def test_validation_loader_does_not_open_dev_or_test(cfg):
+    cli = import_module("scripts.06_run_replay")
+    calls = []
+
+    def load(split):
+        calls.append(split)
+        assert split in ("train", "val")
+        return events([(1, 1, 140 if split == "train" else 162)])
+
+    assert len(cli._read_splits(cfg, load, "val")) == 2
+    assert calls == ["train", "val"]

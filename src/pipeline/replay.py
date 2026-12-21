@@ -10,7 +10,6 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from hashlib import sha256
 from importlib import import_module
 from inspect import unwrap
 from pathlib import Path
@@ -25,6 +24,9 @@ from scipy.linalg import solve
 from threadpoolctl import threadpool_limits
 
 from src.pipeline.checkpoint import check_history_coverage, validate_checkpoint
+from src.pipeline.handoff import as_dict, read_day, write_day
+from src.pipeline.ranking import ALS, EXTRA, MODELS, check_steps, demo_rows, predict
+from src.pipeline.ranking import resolve_rerank_settings as _resolve_rerank_settings
 
 LOG = logging.getLogger(__name__)
 METRIC_COLUMNS = [
@@ -236,6 +238,8 @@ def get_backend(strict=False, local_only=False, *, load_events=None):
     for name, (module, local) in CONTRACTS.items():
         fn = None if local_only else resolve(module, name)
         functions[name] = fn if callable(fn) else local
+    if not local_only:
+        functions.update({name: resolve(mod, name) for name, mod in EXTRA.items()})
     api = SimpleNamespace(**functions)
     api.reference_functions = _check_backend(api, strict=strict, log_steps=True)
     if api.reference_functions and not local_only:
@@ -272,33 +276,6 @@ def _metric_values(result, k):
     return values
 
 
-def _evaluate_days(ev, days, users, folder, model, cfg, stats, api, timings=None):
-    """Đánh giá top-K của danh sách cuối cùng, giữ thứ hạng sau rerank."""
-    rows = []
-    W = cfg["eval"]["W"]
-    cohort = set(map(int, users))
-    for T in days:
-        started = perf_counter()
-        ranked = np.load(folder / f"{T}.npy", allow_pickle=False)
-        recs = {int(u): row[row >= 0].tolist() for u, row in zip(users, ranked)}
-        window = ev.loc[ev.day_index <= T + W]
-        new, fam = api.build_targets(window, T, W=W)
-        for group, targets in (("new", new), ("fam", fam)):
-            valid = {int(u): truth for u, truth in targets.items() if u in cohort and len(truth)}
-            for k in cfg["eval"]["K_list"]:
-                if valid:
-                    values = _metric_values(api.evaluate(recs, valid, k), k)
-                else:
-                    values = {f"Recall@{k}": np.nan, f"NDCG@{k}": np.nan}
-                for metric, value in values.items():
-                    rows.append((T, model, group, metric, value, len(valid), *stats[T]))
-        elapsed = perf_counter() - started
-        if timings is not None:
-            timings[T]["evaluate_s"] = elapsed
-        LOG.info("Chấm %s T=%d %.3fs", model, T, elapsed)
-    return pd.DataFrame(rows, columns=METRIC_COLUMNS)
-
-
 @dataclass
 class ReplayResult:
     metrics: pd.DataFrame
@@ -313,29 +290,6 @@ def _pad(matrix, rows):
     if len(matrix) >= rows:
         return matrix
     return np.pad(matrix, ((0, rows - len(matrix)), (0, 0)))
-
-
-def _resolve_rerank_settings(cfg):
-    """Đọc cấu hình rerank: 'fixed' (rho cố định) hoặc 'personalized' (rho_u)."""
-    rerank_cfg = cfg["rerank"]
-    mode = str(rerank_cfg.get("mode", "fixed"))
-    if mode not in ("fixed", "personalized"):
-        raise ValueError(f"rerank.mode không hợp lệ: {mode!r} (chỉ hỗ trợ 'fixed'/'personalized')")
-    if mode == "fixed":
-        rho = float(rerank_cfg["rho"])
-        if not np.isfinite(rho) or not 0.0 <= rho <= 1.0:
-            raise ValueError("Cần rho trong [0,1]")
-        return mode, rho, None, 0.5355
-    raw_a = rerank_cfg.get("a")
-    if raw_a is None:
-        raise ValueError("Chế độ rerank personalized cần hệ số co rerank.a (>= 0)")
-    a = float(raw_a)
-    if not np.isfinite(a) or a < 0.0:
-        raise ValueError(f"rerank.a phải hữu hạn và >= 0, nhận {raw_a!r}")
-    prior = float(rerank_cfg.get("prior", 0.5355))
-    if not np.isfinite(prior) or not 0.0 <= prior <= 1.0:
-        raise ValueError(f"rerank.prior phải hữu hạn và trong [0,1], nhận {prior!r}")
-    return mode, None, a, prior
 
 
 def _compute_personalized_rhos(history, T, a, prior, target_users):
@@ -397,7 +351,9 @@ def _recommend(
             samples[u] = _details(popular, seen_sets.get(u, set()), popularity)
         return ranked, samples
 
-    repeat = api.repeat_scores(history, T, opts["tau"], n_users, n_items).tocsr()
+    repeat = api.repeat_scores(
+        history, T, cfg["replay"].get("repeat_tau", 14.0), n_users, n_items
+    ).tocsr()
     repeat.sort_indices()
     if repeat.shape != C.shape:
         raise ValueError("repeat_scores và compute_confidence khác kích thước")
@@ -476,7 +432,271 @@ def _details(order, heard, scores):
     return result
 
 
+def _evaluate_saved(ev, days, paths, models, cfg, stats, api, results, seed):
+    """Xây nhãn một lần cho từng mốc sau khi đã lưu toàn bộ gợi ý."""
+    rows = {m: [] for m in models}
+    W = cfg["eval"]["W"]
+    for T in days:
+        started = perf_counter()
+        new, fam = api.build_targets(ev.loc[ev.day_index <= T + W], T, W=W)
+        shared = perf_counter() - started
+        for model in models:
+            started = perf_counter()
+            users, groups, meta = read_day(paths[T, model], expected=(seed, model, T))
+            if meta["digest"] != results[model].rank_digests[T]:
+                raise ValueError("Gợi ý không khớp lần chạy")
+            cohort = set(users.tolist())
+            for group, targets in (("new", new), ("fam", fam)):
+                matrix = groups.get(group, groups.get("mixed"))
+                if matrix is None:
+                    continue
+                valid = {int(u): truth for u, truth in targets.items() if u in cohort and truth}
+                recs = as_dict(users, matrix, valid)
+                for k in cfg["eval"]["K_list"]:
+                    values = (
+                        _metric_values(api.evaluate(recs, valid, k), k)
+                        if valid
+                        else {f"Recall@{k}": np.nan, f"NDCG@{k}": np.nan}
+                    )
+                    for metric, value in values.items():
+                        rows[model].append(
+                            (T, model, group, metric, value, len(valid), *stats[T, model])
+                        )
+                del recs
+            timing = results[model].timings[T]
+            timing["targets_s"] = shared
+            timing["evaluate_s"] = perf_counter() - started + shared
+    for m, result in results.items():
+        result.metrics = pd.DataFrame(rows[m], columns=METRIC_COLUMNS)
+        result.elapsed_s = sum(t["predict_s"] + t["evaluate_s"] for t in result.timings.values())
+
+
+def _settings(cfg, start, end, mode, strategy):
+    opts = cfg["model"]
+    cap = "val_end" if cfg["replay"].get("split") == "val" else "test_end"
+    if start < 1 or start > end or end + cfg["eval"]["W"] > cfg["time"][cap]:
+        raise ValueError(f"Mốc replay không hợp lệ hoặc cửa sổ đánh giá vượt {cap}")
+    if max(cfg["eval"]["K_list"]) > cfg["eval"]["N"] or min(cfg["eval"]["K_list"]) < 1:
+        raise ValueError("Cần 1 <= K <= N")
+    if mode not in ("binary", "freq", "freq_recency"):
+        raise ValueError(f"Chế độ không được hỗ trợ: {mode}")
+    if strategy not in ("no_update", "daily_fold_in", "fold_in_retrain"):
+        raise ValueError(f"Chiến lược không hợp lệ: {strategy}")
+    _resolve_rerank_settings(cfg)
+    if opts["retrain_interval"] < 1:
+        raise ValueError("Cần retrain_interval dương")
+    if (
+        min(opts[x] for x in ("f", "lam", "tau", "eps", "batch_size", "n_iter", "retrain_iter"))
+        <= 0
+    ):
+        raise ValueError("Tham số ALS và batch_size phải dương")
+
+
 @threadpool_limits.wrap(limits=1, user_api="blas")
+def run_models(
+    ev,
+    models,
+    cfg,
+    eval_users,
+    T_start=None,
+    T_end=None,
+    *,
+    demo_users=None,
+    mode=None,
+    checkpoint=None,
+    api=None,
+    on_fit=None,
+    strategy=None,
+    embeddings=None,
+    directory=None,
+    shape=None,
+    workers=1,
+):
+    """Dùng chung X, Y, confidence, danh mục và nhãn giữa các mô hình trong một seed."""
+    opts, replay = cfg["model"], cfg["replay"]
+    strict = replay["strict_contracts"]
+    models = tuple(models)
+    if not models or len(set(models)) != len(models) or set(models) - set(MODELS):
+        raise ValueError(f"Danh sách mô hình không hợp lệ: {models}")
+    api = get_backend(strict=strict) if api is None else api
+    missing = _check_backend(api, strict=strict, log_steps=False)
+    # Tương thích API thử nghiệm cũ khi thiếu backend. Không áp dụng cho strict.
+    legacy = (
+        bool(missing) and not strict and len(models) == 1 and set(models) <= {"als", "popularity"}
+    )
+    if not legacy:
+        check_steps(api, models, cfg, log=False)
+    mode = mode or opts["mode"]
+    start = replay["replay_start"] if T_start is None else T_start
+    end = replay["replay_end"] if T_end is None else T_end
+    strategy = strategy or ("fold_in_retrain" if replay["retrain"] else "daily_fold_in")
+    _settings(cfg, start, end, mode, strategy)
+    users = np.unique(np.asarray(list(eval_users), dtype=np.int64))
+    demos = set(map(int, users if demo_users is None else demo_users))
+    if not len(users) or users[0] < 0 or not demos.issubset(set(users)):
+        raise ValueError("Cần eval_users hợp lệ và chứa mọi demo_users")
+    demo_pos = {u: int(np.searchsorted(users, u)) for u in sorted(demos)}
+    days = range(start, end + 1)
+    X = Y = YtY = None
+    use_als = bool(set(models) & ALS)
+    if use_als and checkpoint is not None:
+        bare = not strict and set(checkpoint) == {"X", "Y"}
+        checked = validate_checkpoint(
+            checkpoint,
+            cfg,
+            start,
+            mode,
+            declared_day=start if bare else None,
+            require_full=not bare,
+        )
+        check_history_coverage(checked, ev, start)
+        X, Y = (np.array(checked[key], dtype=float, copy=True) for key in ("X", "Y"))
+        YtY = Y.T @ Y
+
+    results = {m: ReplayResult(pd.DataFrame(), {}) for m in models}
+    stats, paths = {}, {}
+    extra = {"n_workers": workers} if workers != 1 else {}
+    with TemporaryDirectory(prefix="mldm-replay-") as tmp:
+        folder = Path(tmp) if directory is None else Path(directory)
+        for T in days:
+            started = perf_counter()
+            history = ev.loc[ev.day_index <= T]
+            if history.empty:
+                raise ValueError(f"Không có lịch sử đến T={T}")
+            active = history.loc[history.day_index == T, "user_idx"].unique()
+            n_users = max(
+                int(users[-1]) + 1, int(history.user_idx.max()) + 1, len(X) if X is not None else 0
+            )
+            n_items = max(int(history.track_idx.max()) + 1, len(Y) if Y is not None else 0)
+            if shape is not None:
+                if n_users > shape[0] or n_items > shape[1]:
+                    raise ValueError(f"ID vượt id_maps.json tại T={T}")
+                n_users, n_items = shape
+            history_s = perf_counter() - started
+            folds, retrained, C = 0, False, None
+            confidence_s = fit_s = fold_s = 0.0
+            if use_als:
+                t0 = perf_counter()
+                C = api.compute_confidence(
+                    history, T, mode, opts["alpha"], opts["tau"], opts["eps"], n_users, n_items
+                ).tocsr()
+                C.sum_duplicates()
+                C.eliminate_zeros()
+                C.sort_indices()
+                if C.shape != (n_users, n_items):
+                    raise ValueError(f"Sai kích thước confidence tại T={T}")
+                confidence_s = perf_counter() - t0
+                if X is None:
+                    t0 = perf_counter()
+                    X, Y, _ = api.train_als(
+                        C, opts["f"], opts["lam"], n_iter=opts["n_iter"], seed=cfg["seed"], **extra
+                    )
+                    YtY = Y.T @ Y
+                    fit_s = perf_counter() - t0
+                else:
+                    X = _pad(X, n_users)
+                    if len(Y) < n_items:
+                        Y = _pad(Y, n_items)
+                        YtY = Y.T @ Y
+                if T > start and strategy != "no_update":
+                    t0 = perf_counter()
+                    for u in active:
+                        a, b = C.indptr[u : u + 2]
+                        X[u] = api.fold_in(Y, C.indices[a:b], C.data[a:b], opts["lam"], YtY=YtY)
+                        folds += 1
+                    fold_s = perf_counter() - t0
+                    if (
+                        strategy == "fold_in_retrain"
+                        and (T - start) % opts["retrain_interval"] == 0
+                    ):
+                        t0 = perf_counter()
+                        X, Y, _ = api.train_als(
+                            C,
+                            Y.shape[1],
+                            opts["lam"],
+                            n_iter=opts["retrain_iter"],
+                            seed=cfg["seed"],
+                            Y0=Y,
+                            **extra,
+                        )
+                        YtY = Y.T @ Y
+                        retrained = True
+                        fit_s = perf_counter() - t0
+                if on_fit is not None and (T == start or retrained):
+                    on_fit(T, mode, X, Y)
+            if legacy:
+                (model,) = models
+                t0 = perf_counter()
+                ranked, samples = _recommend(
+                    users, demos, history, T, n_users, n_items, cfg, api, X, Y, C
+                )
+                day_ranks, times = {model: {"mixed": ranked}}, {model: perf_counter() - t0}
+                results[model].demo[T] = samples
+            else:
+                day_ranks, times = predict(
+                    history,
+                    T,
+                    users,
+                    models,
+                    cfg,
+                    api,
+                    (n_users, n_items),
+                    X=X,
+                    Y=Y,
+                    C=C,
+                    embeddings=embeddings,
+                )
+                heard = {}
+                if demos and "als_rerank" in models:
+                    for u in demos:
+                        lo, hi = C.indptr[u : u + 2]
+                        heard[u] = set(C.indices[lo:hi])
+                for model, groups in day_ranks.items():
+                    results[model].demo[T] = {
+                        u: demo_rows(groups, i, heard.get(u, set())) for u, i in demo_pos.items()
+                    }
+            for model in models:
+                t0 = perf_counter()
+                path, key = write_day(folder, cfg["seed"], model, T, users, day_ranks[model])
+                io_s = perf_counter() - t0
+                paths[T, model] = path
+                result = results[model]
+                result.rank_digests[T] = key
+                uses = model in ALS
+                stats[T, model] = len(active), folds if uses else 0
+                rank_s = times.get("catalog", 0) + times[model]
+                if model == "als_rerank":
+                    rank_s += times["als"] + times["pure_repeat"]
+                result.timings[T] = {
+                    "predict_s": history_s
+                    + rank_s
+                    + io_s
+                    + ((confidence_s + fit_s + fold_s) if uses else 0),
+                    "history_s": history_s,
+                    "confidence_s": confidence_s if uses else 0.0,
+                    "fit_s": fit_s if uses else 0.0,
+                    "fold_s": fold_s if uses else 0.0,
+                    "rank_s": rank_s,
+                    "export_s": io_s,
+                    "retrained": retrained and uses,
+                    "fold_in": folds if uses else 0,
+                }
+            LOG.info(
+                "seed=%d T=%d active=%d fold_in=%d retrain=%s rank_s=%s total_predict_s=%.4f",
+                cfg["seed"],
+                T,
+                len(active),
+                folds,
+                retrained,
+                times,
+                perf_counter() - started,
+            )
+            del history, C, day_ranks
+        del X, Y, YtY
+        _evaluate_saved(ev, days, paths, models, cfg, stats, api, results, cfg["seed"])
+    return results
+
+
 def run_replay(
     ev,
     model,
@@ -490,156 +710,33 @@ def run_replay(
     checkpoint=None,
     api=None,
     on_fit=None,
+    **kwargs,
 ):
-    """Chạy 'popularity' hoặc 'als'. Trả ReplayResult(metrics, demo).
-
-    model cũng có thể là dict X, Y của B đã xác nhận huấn luyện đến T_start.
-    Với dict X,Y cũ không có metadata, bên gọi xác nhận mốc huấn luyện.
-    Replay chính thức luôn yêu cầu đầy đủ thông tin từ script 04.
-    Không dùng nhóm demo để lọc tập người được tính metric.
-    """
-    replay_started = perf_counter()
+    """Phiên bản một mô hình. Có thể truyền checkpoint theo giao diện cũ."""
     if isinstance(model, Mapping):
         checkpoint, model = model, "als"
-    if model not in ("popularity", "als"):
-        raise ValueError("model phải là popularity hoặc als")
-    opts, replay = cfg["model"], cfg["replay"]
-    if api is None:
-        api = get_backend(strict=replay["strict_contracts"])
-    elif replay["strict_contracts"]:
-        # Không cho phép bỏ qua kiểm tra bằng cách truyền api có sẵn.
-        _check_backend(api, strict=True, log_steps=False)
-    mode = mode or opts["mode"]
-    start = replay["replay_start"] if T_start is None else T_start
-    end = replay["replay_end"] if T_end is None else T_end
-    if start > end or end + cfg["eval"]["W"] > cfg["time"]["test_end"]:
-        raise ValueError("Mốc replay không hợp lệ hoặc cửa sổ đánh giá vượt test_end")
-    if max(cfg["eval"]["K_list"]) > cfg["eval"]["N"] or min(cfg["eval"]["K_list"]) < 1:
-        raise ValueError("Cần 1 <= K <= N")
-    if mode not in ("binary", "freq", "freq_recency"):
-        raise ValueError(f"Chế độ không được hỗ trợ: {mode}")
-    _resolve_rerank_settings(cfg)
-    if opts["retrain_interval"] < 1:
-        raise ValueError("Cần retrain_interval dương")
-    if (
-        min(opts[x] for x in ("f", "lam", "tau", "eps", "batch_size", "n_iter", "retrain_iter"))
-        <= 0
-    ):
-        raise ValueError("Tham số ALS và batch_size phải dương")
-    users = np.unique(np.asarray(list(eval_users), dtype=np.int64))
-    demos = set(map(int, users if demo_users is None else demo_users))
-    if not len(users) or users[0] < 0 or not demos.issubset(set(users)):
-        raise ValueError("Cần eval_users hợp lệ và chứa mọi demo_users")
-    days = range(start, end + 1)
-    X = Y = YtY = None
-    if model == "als" and checkpoint is not None:
-        # Chỉ dict X,Y thuần của API cũ được xem là đã xác nhận bởi người gọi.
-        # Một tệp qua io.load_model có metadata riêng phải qua đủ các kiểm tra.
-        legacy = not replay["strict_contracts"] and set(checkpoint) == {"X", "Y"}
-        checked = validate_checkpoint(
-            checkpoint,
-            cfg,
-            start,
-            mode,
-            declared_day=start if legacy else None,
-            require_full=not legacy,
-        )
-        check_history_coverage(checked, ev, start)
-        X, Y = (np.array(checked[key], dtype=float, copy=True) for key in ("X", "Y"))
-        YtY = Y.T @ Y
-
-    stats, demo, timings, digests = {}, {}, {}, {}
-
-    user_digest = sha256(users.tobytes())
-    # Mỗi ngày lưu một mảng số nguyên, xóa tự động sau khi chấm xong.
-    with TemporaryDirectory(prefix="mldm-replay-") as tmp:
-        folder = Path(tmp)
-        for T in days:
-            started = perf_counter()
-            history = ev.loc[ev.day_index <= T]
-            active = history.loc[history.day_index == T, "user_idx"].unique()
-            n_users = max(int(users[-1]) + 1, len(X) if X is not None else 0)
-            n_items = len(Y) if Y is not None else 0
-            if not history.empty:
-                n_users = max(n_users, int(history.user_idx.max()) + 1)
-                n_items = max(n_items, int(history.track_idx.max()) + 1)
-            folds, retrained, C = 0, False, None
-            fit_s = 0.0
-            fold_s = 0.0
-            if model == "als" and n_items:
-                C = api.compute_confidence(
-                    history, T, mode, opts["alpha"], opts["tau"], opts["eps"], n_users, n_items
-                ).tocsr()
-                C.sum_duplicates()
-                C.eliminate_zeros()
-                C.sort_indices()
-                if C.shape != (n_users, n_items):
-                    raise ValueError(f"Sai kích thước confidence tại T={T}")
-                if X is None:
-                    fit_start = perf_counter()
-                    X, Y, _ = api.train_als(
-                        C, opts["f"], opts["lam"], n_iter=opts["n_iter"], seed=cfg["seed"]
-                    )
-                    YtY = Y.T @ Y
-                    fit_s = perf_counter() - fit_start
-                else:
-                    X = _pad(X, n_users)
-                    # Bài vừa xuất hiện có vector 0 cho tới lần huấn luyện lại.
-                    if len(Y) < n_items:
-                        Y = _pad(Y, n_items)
-                        YtY = Y.T @ Y
-                if T > start:
-                    fold_start = perf_counter()
-                    for u in active:
-                        a, b = C.indptr[u : u + 2]
-                        X[u] = api.fold_in(Y, C.indices[a:b], C.data[a:b], opts["lam"], YtY=YtY)
-                        folds += 1
-                    fold_s = perf_counter() - fold_start
-                    if replay["retrain"] and (T - start) % opts["retrain_interval"] == 0:
-                        fit_start = perf_counter()
-                        X, Y, _ = api.train_als(
-                            C,
-                            Y.shape[1],
-                            opts["lam"],
-                            n_iter=opts["retrain_iter"],
-                            seed=cfg["seed"],
-                            Y0=Y,
-                        )
-                        YtY = Y.T @ Y
-                        retrained = True
-                        fit_s = perf_counter() - fit_start
-                if on_fit is not None and (T == start or retrained):
-                    on_fit(T, mode, X, Y)
-            rank_start = perf_counter()
-            ranked, demo[T] = _recommend(
-                users, demos, history, T, n_users, n_items, cfg, api, X, Y, C
-            )
-            rank_s = perf_counter() - rank_start
-            digest = user_digest.copy()
-            digest.update(ranked)
-            digests[T] = digest.hexdigest()
-            np.save(folder / f"{T}.npy", ranked, allow_pickle=False)
-            stats[T] = len(active), folds
-            timings[T] = {
-                "predict_s": perf_counter() - started,
-                "fit_s": fit_s,
-                "fold_s": fold_s,
-                "rank_s": rank_s,
-                "retrained": retrained,
-                "fold_in": folds,
-            }
-            LOG.info(
-                "%s/%s T=%d active=%d fold_in=%d retrain=%s %.3fs",
-                model,
-                mode,
-                T,
-                len(active),
-                folds,
-                retrained,
-                perf_counter() - started,
-            )
-            del history, C, ranked
-
-        del X, Y, YtY
-        metrics = _evaluate_days(ev, days, users, folder, model, cfg, stats, api, timings)
-    return ReplayResult(metrics, demo, timings, digests, perf_counter() - replay_started)
+    # API một mô hình của A dùng tên "als" cho danh sách trộn khi chọn rerank.mode.
+    # API run_models của D luôn tách hai kết quả als và als_rerank.
+    key = model
+    if model == "als" and "mode" in cfg["rerank"]:
+        if api is None:
+            api = get_backend(strict=cfg["replay"]["strict_contracts"])
+        if not api.reference_functions:
+            key = "als_rerank"
+    result = run_models(
+        ev,
+        [key],
+        cfg,
+        eval_users,
+        T_start,
+        T_end,
+        demo_users=demo_users,
+        mode=mode,
+        checkpoint=checkpoint,
+        api=api,
+        on_fit=on_fit,
+        **kwargs,
+    )[key]
+    if key != model:
+        result.metrics["model"] = model
+    return result
