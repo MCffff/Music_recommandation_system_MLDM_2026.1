@@ -46,7 +46,7 @@
 <!-- D-REPLAY-LOCK -->
 ```json
 {
-  "code_commit": "19aff00b98f654c300212fe0979006dc06d1d4ca",
+  "code_commit": "1d0abf29155396b504f11b72bb11680b2a417242",
   "models": [
     "random",
     "recent_popularity",
@@ -92,3 +92,5 @@
 ```
 
 > **Ghi chú tích hợp PR #21.** Khóa trên ghi lại phiên bản D trước khi gộp thay đổi của A. SHA trong khóa chỉ áp dụng cho phiên bản đó. Giữ ρ = 0,5 cho kết quả đã chấm và chỉ đối chiếu các biến thể trên validation.
+
+> **Cập nhật mốc mã nguồn sau PR #23.** Khóa lại tại `1d0abf2` để bao gồm thay đổi của C và D trong mã replay và chấm điểm. Giữ nguyên toàn bộ tham số, mô hình và ba seed đã chốt trước test.
