@@ -1,71 +1,87 @@
-# music-recsys
+# Hệ thống gợi ý nhạc cá nhân hóa hằng ngày
 
-Gợi ý nhạc cá nhân hóa hằng ngày dựa trên lịch sử nghe và hành vi nghe lặp (Deezer Listening Events).
+Dự án dùng lịch sử nghe Deezer để gợi ý bài quen và bài mới. Mã nguồn gồm các baseline, Weighted ALS, Item-kNN, rerank, đánh giá theo thời gian và ứng dụng demo Streamlit.
 
-## Cài đặt
+## Nội dung có trong kho Git
+
+Kho Git chứa mã nguồn, cấu hình, kiểm thử, tài liệu và các bảng kết quả đã commit. Dữ liệu thô, dữ liệu đã xử lý và thư mục `outputs/` không được lưu trong Git. Vì vậy, sau khi clone, ứng dụng Streamlit chưa có dữ liệu demo để mở; cần lấy bộ dữ liệu đầu ra được cung cấp riêng hoặc tự tạo đầu ra bằng các bước bên dưới.
+
+## Cài đặt trên Windows
+
+Cài Python 3.11 trở lên, mở PowerShell tại thư mục gốc dự án rồi chạy:
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\Activate.ps1       # PowerShell trên Windows; Git Bash: source .venv/Scripts/activate; Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
-python scripts/00_check_env.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts/00_check_env.py
 ```
 
-## Thư mục dữ liệu
+## Chạy demo Streamlit
 
-`data/` và `outputs/` không được commit lên Git. Sau khi clone repo, tạo các thư mục còn thiếu (hoặc tải các tệp đã xử lý từ Google Drive vào `data/processed/`):
-
-```bash
-mkdir -p data/{raw,interim,processed} outputs/{models,figures}
-```
-
-## Tái tạo dữ liệu (Công đoạn 1)
-
-Khi đã đặt dữ liệu thô vào `data/raw/user_sessions/` (500 tệp) và `data/raw/track_embeddings/`:
+Ứng dụng đọc các tệp đã tạo trong `outputs/`; các tệp này không có sẵn trong kho Git. Nếu được cung cấp bộ demo đã xuất, chép đúng cấu trúc `outputs/` vào thư mục gốc dự án rồi chạy:
 
 ```powershell
-# 1. Lấy mẫu người dùng theo hàm băm (mẫu chính < 30 -> ~3%, mẫu dev < 6 -> ~0.6%)
-python scripts/01_sample_data.py
-
-# 2. Gộp, gán day_index (UTC từ 2022-03-01), chia train/val/test/dev, tạo id_maps.json và embeddings.npy
-python scripts/02_build_events.py
-
-# Hoặc chỉ tạo embeddings.npy và xuất báo cáo kiểm tra mẫu + đối chiếu 5 user gốc:
-python scripts/02_build_events.py --only-embeddings --verify-report
-
-# 3. Chạy kiểm thử phần dữ liệu
-python -m pytest -v tests/test_split.py
+.\.venv\Scripts\python.exe -m streamlit run src/app/streamlit_app.py
 ```
 
-## Schema dữ liệu trong `data/processed/`
+Bộ demo cần tối thiểu `demo_manifest.json`, `demo_recs.json`, `demo_history.parquet` và `metrics_by_day.csv`. Manifest có thể yêu cầu thêm các tệp `metrics_by_day_<mode>.csv`. Nếu chưa có bộ đầu ra này, giao diện sẽ báo thiếu kết quả replay; việc cài package không tự huấn luyện mô hình hay tải dữ liệu.
 
-Tất cả bảng sự kiện đều được sắp theo `(user_idx, ts)` và chia tuyệt đối theo `day_index` (ngày 1 = `2022-03-01 UTC`, ngày 184 = `2022-08-31 UTC`):
+## Dữ liệu
 
-| Tệp | Mô tả | Cột / Định dạng |
-| --- | --- | --- |
-| `events_train.parquet` | Tập huấn luyện mẫu chính (`day_index` 1–140) | `user_idx (int32)`, `track_idx (int32)`, `day_index (int16)`, `ts (int64)`, `session_id (int64)` |
-| `events_val.parquet` | Tập validation mẫu chính (`day_index` 141–162) | Như trên |
-| `events_test.parquet` | Tập test mẫu chính (`day_index` 163–184) | Như trên |
-| `events_dev.parquet` | Mẫu dev (`hash % 1000 < 6`, tập con của mẫu chính, ngày 1–184) | Như trên |
-| `id_maps.json` | Ánh xạ cố định giữa ID gốc và chỉ mục liên tục `0..n-1` | `n_users`, `n_items`, `user_id_to_idx`, `idx_to_user_id`, `track_id_to_idx`, `idx_to_track_id` |
-| `embeddings.npy` | Ma trận vector bài hát chuẩn hóa L2, khớp thứ tự `track_idx` | NumPy `float32`, shape `(50000, 128)` |
+Dữ liệu nguồn là Deezer Listening Events. Xem thông tin và điều kiện sử dụng tại [Zenodo](https://zenodo.org/records/13890194) và [Deezer RecSys Challenge](https://github.com/deezer/recsys24-pisa). Dữ liệu không được lưu trong kho Git. Đặt dữ liệu thô theo cấu trúc mà script lấy mẫu yêu cầu, gồm `data/raw/user_sessions/` và `data/raw/track_embeddings/`.
 
-> **Lưu ý:** `id_maps.json` đã được khóa sau khi tạo mẫu; không thay đổi ánh xạ để các phần A, B, C, D dùng chung chỉ mục nhất quán. Thống kê chi tiết và bảng đối chiếu mẫu nằm ở `report/data_stats.md`.
+Tạo dữ liệu mẫu và các tập chia thời gian:
 
-### Cách nạp dữ liệu trong code
-
-```python
-from src.common.io import load_events, load_id_maps
-# hoặc: from src.data import load_events, load_id_maps
-
-train_df = load_events("train")   # "train" | "val" | "test" | "dev" | "all"
-id_maps = load_id_maps()
+```powershell
+.\.venv\Scripts\python.exe scripts/01_sample_data.py
+.\.venv\Scripts\python.exe scripts/02_build_events.py
 ```
 
-## Thứ tự chạy
+Ngày 1–140 là train, 141–162 là validation và 163–184 là test. Replay đánh giá các mốc T=162–177 với cửa sổ 7 ngày. Không thay đổi ánh xạ ID sau khi tạo dữ liệu đã xử lý.
 
-`scripts` 00 đến 07 (chi tiết các công đoạn sau bổ sung dần).
+## Chạy thực nghiệm
 
-## Quy ước
+Các lệnh sau chạy baseline, huấn luyện ALS, thí nghiệm validation và phân tích lỗi:
 
-Mọi quyết định tham số ghi vào `docs/decision_log.md`.
+```powershell
+.\.venv\Scripts\python.exe scripts/03_run_baselines.py
+.\.venv\Scripts\python.exe scripts/04_train_als.py --split train
+.\.venv\Scripts\python.exe scripts/05_run_experiments.py --suite baselines ablation compare
+.\.venv\Scripts\python.exe scripts/05_run_experiments.py --suite sensitivity curves seeds compare
+.\.venv\Scripts\python.exe scripts/06_run_replay.py --split val
+.\.venv\Scripts\python.exe scripts/08_error_analysis.py --als
+.\.venv\Scripts\python.exe scripts/07_make_report_assets.py
+```
+
+## Replay và chấm điểm test
+
+Chỉ chạy test sau khi dữ liệu, cấu hình và giao thức đã được khóa. Replay có thể mất nhiều giờ. Cần có đầy đủ dữ liệu đã xử lý và checkpoint theo cấu hình. Sau khi replay hoàn tất, kiểm tra bộ bàn giao, chấm điểm và tạo tài sản báo cáo:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/06_run_replay.py --split test
+.\.venv\Scripts\python.exe scripts/09_check_handoff.py
+.\.venv\Scripts\python.exe scripts/10_score_test.py
+.\.venv\Scripts\python.exe scripts/07_make_report_assets.py
+```
+
+Script 09 kiểm tra demo và toàn bộ replay test đã lưu trong `outputs/test_replay/`, gồm chỉ mục, thứ hạng từng ngày và dấu `SUCCESS`. Các tệp này không nằm trong Git; chỉ có thể chạy kiểm tra sau khi có đầy đủ đầu ra replay.
+
+Cấu hình chính ở `config.yaml`, lưới validation ở `experiments/configs/val_grid.yaml`, và lịch sử quyết định ở `docs/decision_log.md`.
+
+## Kiểm thử
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
+
+## Cấu trúc chính
+
+| Đường dẫn | Nội dung |
+| --- | --- |
+| `src/` | Xử lý dữ liệu, mô hình, đánh giá, replay và ứng dụng |
+| `scripts/` | Các lệnh chạy pipeline từ 00 đến 10 |
+| `tests/` | Kiểm thử tự động |
+| `experiments/configs/` | Cấu hình thí nghiệm và lưới tham số |
+| `experiments/results/` | Kết quả đã được commit |
+| `report/` | Bản thảo báo cáo và tài liệu kết quả |
+| `docs/` | Nhật ký quyết định và tài liệu bàn giao |
